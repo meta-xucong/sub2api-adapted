@@ -17,6 +17,12 @@ import (
 	"go.uber.org/zap"
 )
 
+func (h *OpenAIGatewayHandler) writeImageCapacityUnavailable(c *gin.Context, streamStarted bool) {
+	markOpsRoutingCapacityLimited(c)
+	h.handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests, "rate_limit_error",
+		"image_capacity_unavailable", "No compatible image provider has an available slot", streamStarted, false)
+}
+
 // Images handles OpenAI Images API requests.
 // POST /v1/images/generations
 // POST /v1/images/edits
@@ -103,7 +109,10 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		h.openAISecurityAuditError(c, decision)
 		return
 	}
-	imageReleaseFunc, acquired := h.acquireImageGenerationSlot(c, streamStarted)
+	noQueue := h.cfg != nil && h.cfg.Gateway.ImageNoQueueGroupID > 0 &&
+		apiKey.GroupID != nil && *apiKey.GroupID == h.cfg.Gateway.ImageNoQueueGroupID &&
+		clientRequestModel == "gpt-image-2" && !parsed.IsEdits()
+	imageReleaseFunc, acquired := h.acquireImageGenerationSlotWithWaitPolicy(c, streamStarted, !noQueue)
 	if !acquired {
 		return
 	}
@@ -125,7 +134,21 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 	routingStart := time.Now()
 
-	userReleaseFunc, acquired := h.acquireResponsesUserSlot(c, subject.UserID, subject.Concurrency, parsed.Stream, &streamStarted, reqLog)
+	var userReleaseFunc func()
+	if noQueue {
+		userReleaseFunc, acquired, err = h.concurrencyHelper.TryAcquireUserSlot(c.Request.Context(), subject.UserID, subject.Concurrency)
+		if err != nil {
+			h.handleConcurrencyError(c, err, "user", streamStarted)
+			return
+		}
+		if !acquired {
+			h.writeImageCapacityUnavailable(c, streamStarted)
+			return
+		}
+		userReleaseFunc = wrapReleaseOnDone(c.Request.Context(), userReleaseFunc)
+	} else {
+		userReleaseFunc, acquired = h.acquireResponsesUserSlot(c, subject.UserID, subject.Concurrency, parsed.Stream, &streamStarted, reqLog)
+	}
 	if !acquired {
 		return
 	}
@@ -220,6 +243,10 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 				}
 				return
 			}
+			if noQueue && (errors.Is(err, service.ErrNoAvailableAccounts) || len(failedAccountIDs) > 0) {
+				h.writeImageCapacityUnavailable(c, streamStarted)
+				return
+			}
 			if h.handleSmartRouterImageUnavailable(c, err, streamStarted) {
 				return
 			}
@@ -271,6 +298,10 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 			return
 		}
 		if selection == nil || selection.Account == nil {
+			if noQueue {
+				h.writeImageCapacityUnavailable(c, streamStarted)
+				return
+			}
 			cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, clientRequestModel, routingModel, service.PlatformOpenAI)
 			if !cls.ModelNotFound {
 				markOpsRoutingCapacityLimited(c)
@@ -297,6 +328,25 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		sessionHash = ensureOpenAIPoolModeSessionHash(sessionHash, account)
 		reqLog.Debug("openai.images.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
 		setOpsSelectedAccount(c, account.ID, account.Platform)
+
+		if noQueue && !selection.Acquired {
+			release, acquired, err := h.concurrencyHelper.TryAcquireAccountSlot(requestCtx, account.ID, account.Concurrency)
+			if err != nil {
+				h.handleConcurrencyError(c, err, "account", streamStarted)
+				return
+			}
+			if !acquired {
+				failedAccountIDs[account.ID] = struct{}{}
+				if switchCount >= maxAccountSwitches {
+					h.writeImageCapacityUnavailable(c, streamStarted)
+					return
+				}
+				switchCount++
+				continue
+			}
+			selection.Acquired = true
+			selection.ReleaseFunc = release
+		}
 
 		accountReleaseFunc, slotResult := h.acquireResponsesAccountSlot(c, apiKey.GroupID, sessionHash, selection, parsed.Stream, &streamStarted, reqLog)
 		if slotResult == openAISlotAcquireProfitVetoed {
@@ -325,6 +375,10 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 			lastImageAdmissionErr = admissionErr
 			failedAccountIDs[account.ID] = struct{}{}
 			if switchCount >= maxAccountSwitches {
+				if noQueue {
+					h.writeImageCapacityUnavailable(c, streamStarted)
+					return
+				}
 				h.handleSmartRouterImageUnavailable(c, admissionErr, streamStarted)
 				return
 			}
@@ -346,7 +400,11 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 				}
 			}()
 			result, err := h.gatewayService.ForwardImages(attemptCtx, c, account, body, parsed, channelMapping.MappedModel)
-			h.gatewayService.ReportSmartRouterImageResult(attemptCtx, account, parsed, result, err, time.Since(forwardStart).Milliseconds())
+			var failover *service.UpstreamFailoverError
+			if !noQueue || account.ID != h.cfg.Gateway.ImageNoQueueBridgeAccountID ||
+				!errors.As(err, &failover) || !service.IsBridgeImagePreAdmissionBusy(failover.StatusCode, failover.ResponseBody) {
+				h.gatewayService.ReportSmartRouterImageResult(attemptCtx, account, parsed, result, err, time.Since(forwardStart).Milliseconds())
+			}
 			return result, err
 		}()
 		forwardDurationMs := time.Since(forwardStart).Milliseconds()
@@ -441,6 +499,17 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 				}
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {
+					if noQueue && account.ID == h.cfg.Gateway.ImageNoQueueBridgeAccountID &&
+						service.IsBridgeImagePreAdmissionBusy(failoverErr.StatusCode, failoverErr.ResponseBody) &&
+						service.OpenAIImagesJSONKeepaliveAdjustedWrittenSize(c) == writerSizeBeforeForward && !failoverClientGone(c) {
+						failedAccountIDs[account.ID] = struct{}{}
+						if switchCount >= maxAccountSwitches {
+							h.writeImageCapacityUnavailable(c, streamStarted)
+							return
+						}
+						switchCount++
+						continue
+					}
 					h.gatewayService.ReportOpenAIImageScheduleResult(requestCtx, account, openAIAccountScheduleModel(c, account, requestModel, false, result), false, nil, err)
 					if service.OpenAIImagesJSONKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeForward {
 						reqLog.Warn("openai.images.upstream_failover_skipped_after_flush",
@@ -455,6 +524,12 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 							zap.Int64("account_id", account.ID),
 							zap.Int("upstream_status", failoverErr.StatusCode),
 						)
+						return
+					}
+					if noQueue {
+						// An upstream call may already have started generation. Only the
+						// configured Bridge's explicit pre-admission reply allows a second provider.
+						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
 					if failoverErr.RetryableOnSameAccount {

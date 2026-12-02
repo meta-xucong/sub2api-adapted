@@ -3561,11 +3561,15 @@ func (h *OpenAIGatewayHandler) submitMandatoryUsageRecordTask(parent context.Con
 }
 
 func (h *OpenAIGatewayHandler) acquireImageGenerationSlot(c *gin.Context, streamStarted bool) (func(), bool) {
+	return h.acquireImageGenerationSlotWithWaitPolicy(c, streamStarted, true)
+}
+
+func (h *OpenAIGatewayHandler) acquireImageGenerationSlotWithWaitPolicy(c *gin.Context, streamStarted, allowWait bool) (func(), bool) {
 	if h == nil || h.cfg == nil || h.imageLimiter == nil {
 		return nil, true
 	}
 	imageConcurrency := h.cfg.Gateway.ImageConcurrency
-	wait := strings.TrimSpace(imageConcurrency.OverflowMode) == config.ImageConcurrencyOverflowModeWait
+	wait := allowWait && strings.TrimSpace(imageConcurrency.OverflowMode) == config.ImageConcurrencyOverflowModeWait
 	release, acquired := h.imageLimiter.Acquire(
 		c.Request.Context(),
 		imageConcurrency.Enabled,

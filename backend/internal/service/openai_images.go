@@ -740,6 +740,10 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 		_ = resp.Body.Close()
 		respBody = s.redactAgentIdentitySensitiveBody(upstreamCtx, account, respBody)
 		resp.Body = io.NopCloser(bytes.NewReader(respBody))
+		if s.cfg != nil && s.cfg.Gateway.ImageNoQueueBridgeAccountID == account.ID &&
+			IsBridgeImagePreAdmissionBusy(resp.StatusCode, respBody) {
+			return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody}
+		}
 		upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 		upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 		if isOpenAIImagesInsufficientBalance(respBody) {

@@ -1150,7 +1150,9 @@ type GatewayConfig struct {
 	// OpenAIProxyStreamCircuit: Responses SSE 代理断流熔断策略。
 	OpenAIProxyStreamCircuit GatewayOpenAIProxyStreamCircuitConfig `mapstructure:"openai_proxy_stream_circuit"`
 	// ImageConcurrency: 图片生成独立并发限制配置（默认关闭）
-	ImageConcurrency ImageConcurrencyConfig `mapstructure:"image_concurrency"`
+	ImageConcurrency            ImageConcurrencyConfig `mapstructure:"image_concurrency"`
+	ImageNoQueueGroupID         int64                  `mapstructure:"image_no_queue_group_id"`
+	ImageNoQueueBridgeAccountID int64                  `mapstructure:"image_no_queue_bridge_account_id"`
 
 	// HTTP 上游连接池配置（性能优化：支持高并发场景调优）
 	// MaxIdleConns: 所有主机的最大空闲连接总数
@@ -2689,6 +2691,8 @@ func setDefaults() {
 	viper.SetDefault("gateway.cn_providers.balance_threshold", 0.5)
 	viper.SetDefault("gateway.cn_providers.balance_check_interval_minutes", 10)
 	viper.SetDefault("gateway.image_concurrency.enabled", false)
+	viper.SetDefault("gateway.image_no_queue_group_id", int64(0))
+	viper.SetDefault("gateway.image_no_queue_bridge_account_id", int64(0))
 	viper.SetDefault("gateway.image_concurrency.max_concurrent_requests", 0)
 	viper.SetDefault("gateway.image_concurrency.overflow_mode", ImageConcurrencyOverflowModeReject)
 	viper.SetDefault("gateway.image_concurrency.wait_timeout_seconds", 30)
@@ -3633,6 +3637,10 @@ func (c *Config) Validate() error {
 	}
 	if c.Gateway.ImageConcurrency.MaxConcurrentRequests < 0 {
 		return fmt.Errorf("gateway.image_concurrency.max_concurrent_requests must be non-negative")
+	}
+	if c.Gateway.ImageNoQueueGroupID < 0 || c.Gateway.ImageNoQueueBridgeAccountID < 0 ||
+		(c.Gateway.ImageNoQueueGroupID == 0) != (c.Gateway.ImageNoQueueBridgeAccountID == 0) {
+		return fmt.Errorf("gateway.image_no_queue_group_id and gateway.image_no_queue_bridge_account_id must both be positive or both disabled")
 	}
 	switch strings.TrimSpace(c.Gateway.ImageConcurrency.OverflowMode) {
 	case "", ImageConcurrencyOverflowModeReject, ImageConcurrencyOverflowModeWait:
