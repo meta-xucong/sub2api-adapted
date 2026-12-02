@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -602,6 +604,7 @@ func (s *SettingService) UpdateUnifiedGatewayRoutePricing(ctx context.Context, u
 		return nil, errors.New("route pricing admin dependencies are unavailable")
 	}
 	var response *UnifiedGatewayRoutePricingAdminState
+	var reconfigureWokey bool
 	err := func() error {
 		s.routePricingMu.Lock()
 		defer s.routePricingMu.Unlock()
@@ -648,11 +651,27 @@ func (s *SettingService) UpdateUnifiedGatewayRoutePricing(ctx context.Context, u
 			allowed[account.ID] = struct{}{}
 		}
 		manualEntries := cloneUnifiedGatewayRoutePricingEntries(update.Entries)
+		// Scheduling availability can change independently of saved prices.
+		// An unchanged manual card can be carried forward only in its own group.
+		preservedManual := make(map[string]UnifiedGatewayRoutePricingEntry)
+		if current.TargetGroupID == update.TargetGroupID {
+			for _, entry := range current.Entries {
+				if entry.Source != "" {
+					continue
+				}
+				key := unifiedGatewayRoutePricingKey(current.TargetGroupID, entry.AccountID, entry.Model, entry.Kind, entry.ImagePricingMode, entry.ImageSize, entry.ImageQuality, entry.VideoResolution, entry.VideoDurationSeconds)
+				preservedManual[key] = entry
+			}
+		}
 		for _, entry := range manualEntries {
 			if entry.Source != "" || entry.SourceFX != "" || entry.SourceFetchedAt != nil || entry.SourceCatalogSHA256 != "" || len(entry.SourceSKUs) != 0 || entry.SyncState != "" || entry.SyncReason != "" {
 				return errors.New("wokey managed entries cannot be submitted through the general route pricing update")
 			}
 			if _, ok := allowed[entry.AccountID]; !ok {
+				key := unifiedGatewayRoutePricingKey(update.TargetGroupID, entry.AccountID, entry.Model, entry.Kind, entry.ImagePricingMode, entry.ImageSize, entry.ImageQuality, entry.VideoResolution, entry.VideoDurationSeconds)
+				if existing, found := preservedManual[key]; found && reflect.DeepEqual(existing, entry) {
+					continue
+				}
 				return fmt.Errorf("account %d is not schedulable in the target group", entry.AccountID)
 			}
 		}
@@ -660,6 +679,7 @@ func (s *SettingService) UpdateUnifiedGatewayRoutePricing(ctx context.Context, u
 		if current.WokeySync != nil {
 			wokeyCfg = *current.WokeySync
 		}
+		previousWokey := wokeyCfg
 		if update.WokeySync != nil {
 			wokeyCfg.Enabled = update.WokeySync.Enabled
 			wokeyCfg.AccountIDs = append([]int64(nil), update.WokeySync.AccountIDs...)
@@ -670,7 +690,13 @@ func (s *SettingService) UpdateUnifiedGatewayRoutePricing(ctx context.Context, u
 		if err != nil {
 			return err
 		}
-		if len(wokeyCfg.AccountIDs) > 0 {
+		previousWokey, previousErr := normalizeUnifiedGatewayWokeySyncConfig(previousWokey)
+		reconfigureWokey = previousErr != nil || current.TargetGroupID != update.TargetGroupID ||
+			previousWokey.Enabled != wokeyCfg.Enabled || previousWokey.FX != wokeyCfg.FX ||
+			previousWokey.IntervalMinutes != wokeyCfg.IntervalMinutes || !slices.Equal(previousWokey.AccountIDs, wokeyCfg.AccountIDs)
+		// An unchanged sync scope may contain accounts that are temporarily
+		// unschedulable. Revalidate when the sync configuration or group changes.
+		if len(wokeyCfg.AccountIDs) > 0 && reconfigureWokey {
 			if _, err := s.validatedWokeyAccountIDs(ctx, update.TargetGroupID, wokeyCfg.AccountIDs); err != nil {
 				return err
 			}
@@ -723,10 +749,12 @@ func (s *SettingService) UpdateUnifiedGatewayRoutePricing(ctx context.Context, u
 	if err != nil {
 		return nil, err
 	}
-	if err := s.reconfigureWokeyPriceSync(ctx); err != nil {
-		// The accepted configuration is already saved and hot-published. A worker
-		// startup error is logged without claiming the update itself was rolled back.
-		logger.LegacyPrintf("service.setting", "Wokey price worker reconfiguration failed: %s", sanitizedWokeyErrorCode(err))
+	if reconfigureWokey {
+		if err := s.reconfigureWokeyPriceSync(ctx); err != nil {
+			// The accepted configuration is already saved and hot-published. A worker
+			// startup error is logged without claiming the update itself was rolled back.
+			logger.LegacyPrintf("service.setting", "Wokey price worker reconfiguration failed: %s", sanitizedWokeyErrorCode(err))
+		}
 	}
 	return response, nil
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -1177,6 +1178,81 @@ func TestUpdateUnifiedGatewayRoutePricingUsesCASAndHotPublishesTheSameRevision(t
 		Entries: []UnifiedGatewayRoutePricingEntry{{AccountID: 999, Model: "x", Kind: UnifiedGatewayRoutePricingToken, Multiplier: routePricingFloat(1)}},
 	})
 	require.ErrorContains(t, err, "not schedulable")
+}
+
+func TestUpdateUnifiedGatewayRoutePricingPreservesUnchangedUnschedulableCards(t *testing.T) {
+	old := UnifiedGatewayRoutePricingEntry{AccountID: 21, Model: "claude-fable-5", Kind: UnifiedGatewayRoutePricingToken, Multiplier: routePricingFloat(0.4)}
+	active := UnifiedGatewayRoutePricingEntry{AccountID: 25, Model: "glm-5.3", Kind: UnifiedGatewayRoutePricingToken, Multiplier: routePricingFloat(0.4)}
+	initial := UnifiedGatewayRoutePricingConfig{TargetGroupID: 7, Revision: 10, Entries: []UnifiedGatewayRoutePricingEntry{old, active}}
+	raw, err := json.Marshal(initial)
+	require.NoError(t, err)
+	repo := &routePricingSettingRepoFake{raw: string(raw), exists: true}
+	svc := &SettingService{settingRepo: repo,
+		routePricingGroupRepo:   &routePricingGroupRepoFake{groups: []Group{{ID: 7, Name: "unified", Platform: PlatformComposite, Status: StatusActive}}},
+		routePricingAccountRepo: &routePricingAccountRepoFake{accounts: []Account{{ID: 25, Name: "active"}}},
+	}
+	active.Multiplier = routePricingFloat(0.35)
+	state, err := svc.UpdateUnifiedGatewayRoutePricing(context.Background(), UnifiedGatewayRoutePricingUpdate{
+		ExpectedRevision: 10, TargetGroupID: 7, Entries: []UnifiedGatewayRoutePricingEntry{old, active},
+	})
+	require.NoError(t, err)
+	require.EqualValues(t, 11, state.ActiveRevision)
+	require.Contains(t, state.Saved.Entries, old)
+
+	changed := old
+	changed.Multiplier = routePricingFloat(0.1)
+	_, err = svc.UpdateUnifiedGatewayRoutePricing(context.Background(), UnifiedGatewayRoutePricingUpdate{
+		ExpectedRevision: 11, TargetGroupID: 7, Entries: []UnifiedGatewayRoutePricingEntry{changed, active},
+	})
+	require.ErrorContains(t, err, "not schedulable")
+	newDormant := old
+	newDormant.Model = "different-model"
+	_, err = svc.UpdateUnifiedGatewayRoutePricing(context.Background(), UnifiedGatewayRoutePricingUpdate{
+		ExpectedRevision: 11, TargetGroupID: 7, Entries: []UnifiedGatewayRoutePricingEntry{old, newDormant, active},
+	})
+	require.ErrorContains(t, err, "not schedulable")
+	require.EqualValues(t, 11, svc.ActiveUnifiedGatewayRoutePricing().Revision)
+}
+
+func TestUpdateUnifiedGatewayRoutePricingPreservesUnchangedUnavailableWokeyScope(t *testing.T) {
+	managed := UnifiedGatewayRoutePricingEntry{
+		AccountID: 27, Model: "wokey-model", Kind: UnifiedGatewayRoutePricingToken,
+		TokenBasePrice: routePricingTokenBase(1, 2, 0.1, 0, 0, 0), Source: UnifiedGatewayWokeySource,
+		SourceFX: "6.9", SourceFetchedAt: routePricingTestTime(), SourceCatalogSHA256: strings.Repeat("a", 64),
+		SourceSKUs: []UnifiedGatewayWokeySourceSKU{{SKUID: "input", Meter: "input_tokens", Unit: "token", Quantity: "1000000", PriceUSD: "1"}}, SyncState: "current",
+	}
+	manual := UnifiedGatewayRoutePricingEntry{AccountID: 25, Model: "active-model", Kind: UnifiedGatewayRoutePricingToken, Multiplier: routePricingFloat(0.4)}
+	initial := UnifiedGatewayRoutePricingConfig{TargetGroupID: 7, Revision: 1, Entries: []UnifiedGatewayRoutePricingEntry{manual, managed}, WokeySync: &UnifiedGatewayWokeySyncConfig{Enabled: true, AccountIDs: []int64{27}, FX: "6.9", IntervalMinutes: 60}}
+	raw, err := json.Marshal(initial)
+	require.NoError(t, err)
+	repo := &routePricingSettingRepoFake{raw: string(raw), exists: true}
+	svc := &SettingService{settingRepo: repo,
+		routePricingGroupRepo:   &routePricingGroupRepoFake{groups: []Group{{ID: 7, Name: "unified", Platform: PlatformComposite, Status: StatusActive}}},
+		routePricingAccountRepo: &routePricingAccountRepoFake{accounts: []Account{{ID: 25, Name: "active"}}},
+	}
+	workerDone := make(chan struct{})
+	close(workerDone)
+	cancelled := false
+	worker := &wokeyPriceSyncWorker{cancel: func() { cancelled = true }, done: workerDone}
+	svc.wokeySyncWorker = worker
+	manual.Multiplier = routePricingFloat(0.35)
+	state, err := svc.UpdateUnifiedGatewayRoutePricing(context.Background(), UnifiedGatewayRoutePricingUpdate{ExpectedRevision: 1, TargetGroupID: 7, Entries: []UnifiedGatewayRoutePricingEntry{manual}})
+	require.NoError(t, err)
+	require.Contains(t, svc.ActiveUnifiedGatewayRoutePricing().Entries, managed)
+	require.False(t, cancelled, "unrelated manual price saves must not restart or stop Wokey sync")
+	require.Same(t, worker, svc.wokeySyncWorker)
+	require.Equal(t, []int64{27}, state.Saved.WokeySync.AccountIDs)
+	require.Equal(t, "6.9", state.Saved.WokeySync.FX)
+
+	_, err = svc.UpdateUnifiedGatewayRoutePricing(context.Background(), UnifiedGatewayRoutePricingUpdate{ExpectedRevision: 2, TargetGroupID: 7, Entries: []UnifiedGatewayRoutePricingEntry{manual}, WokeySync: &UnifiedGatewayWokeySyncConfig{Enabled: true, AccountIDs: []int64{27}, FX: "6.9", IntervalMinutes: 60}})
+	require.NoError(t, err, "an explicitly submitted unchanged sync scope must also be preserved")
+	require.False(t, cancelled)
+	require.Same(t, worker, svc.wokeySyncWorker)
+	require.Contains(t, svc.ActiveUnifiedGatewayRoutePricing().Entries, managed)
+
+	_, err = svc.UpdateUnifiedGatewayRoutePricing(context.Background(), UnifiedGatewayRoutePricingUpdate{ExpectedRevision: 3, TargetGroupID: 7, Entries: []UnifiedGatewayRoutePricingEntry{manual}, WokeySync: &UnifiedGatewayWokeySyncConfig{Enabled: true, AccountIDs: []int64{27}, FX: "7", IntervalMinutes: 60}})
+	require.ErrorIs(t, err, ErrUnifiedGatewayWokeySyncScope)
+	require.EqualValues(t, 3, svc.ActiveUnifiedGatewayRoutePricing().Revision)
 }
 
 func TestUpdateUnifiedGatewayRoutePricingHasNoFallibleReadAfterSuccessfulCAS(t *testing.T) {
