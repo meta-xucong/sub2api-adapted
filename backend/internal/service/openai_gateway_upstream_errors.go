@@ -250,6 +250,12 @@ func (s *OpenAIGatewayService) shouldFailoverUpstreamError(statusCode int) bool 
 	}
 }
 
+// IsBridgeImagePreAdmissionBusy reports an explicit, trusted Bridge capacity rejection.
+func IsBridgeImagePreAdmissionBusy(statusCode int, body []byte) bool {
+	return statusCode == http.StatusServiceUnavailable &&
+		gjson.GetBytes(body, "error.code").String() == "bridge_busy_before_admission"
+}
+
 // shouldFailoverOpenAIImagesResponse keeps the image-only upstream_text_reply
 // lane-mismatch rule out of ordinary Responses and text requests.
 func (s *OpenAIGatewayService) shouldFailoverOpenAIImagesResponse(account *Account, statusCode int, upstreamMsg string, upstreamBody []byte) bool {
