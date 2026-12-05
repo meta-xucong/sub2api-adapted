@@ -129,6 +129,78 @@ func TestSmartRouterTextProbeOnlyCountsText(t *testing.T) {
 	require.Equal(t, textProbeSlow, readSmartRouterTextProbe(expired, strings.NewReader("")))
 }
 
+func TestSmartRouterTextProbeHighConfirmationAndRecovery(t *testing.T) {
+	resetOpenAIAdvancedSchedulerSettingCacheForTest()
+	ctx := context.Background()
+	account := Account{
+		ID: 15, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, Concurrency: 1,
+		Credentials: map[string]any{"api_key": "example", "model_mapping": map[string]any{"gpt-alpha": "gpt-alpha", "gpt-beta": "gpt-beta", "gpt-image-2": "gpt-image-2"}},
+	}
+	cfg := &config.Config{}
+	cfg.Gateway.SmartRouter.Enabled = true
+	cfg.Gateway.SmartRouter.TextProbeEnabled = true
+	cfg.Gateway.SmartRouter.TextProbeTimeoutSeconds = 30
+	gateway := &OpenAIGatewayService{
+		cfg: cfg, accountRepo: schedulerTestOpenAIAccountRepo{accounts: []Account{account}},
+		concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{}),
+	}
+	target := resolveSmartRouterTextProbeTarget(&account, "gpt-alpha")
+	for _, elapsed := range []time.Duration{time.Second, 20 * time.Second, 30*time.Second + time.Nanosecond} {
+		require.False(t, target.needsHighConfirmation(smartRouterTextProbeObservation{outcome: textProbeHealthy, elapsed: elapsed}))
+	}
+	require.Equal(t, 30*time.Second, target.timeout(45))
+	require.True(t, target.needsHighConfirmation(smartRouterTextProbeObservation{outcome: textProbeHealthy, elapsed: 30 * time.Second}))
+	require.False(t, target.needsHighConfirmation(smartRouterTextProbeObservation{outcome: textProbeSlow, elapsed: 30 * time.Second}))
+	chat := target
+	chat.endpoint = "/v1/chat/completions"
+	chat.highReasoning = true
+	chatReq, err := gateway.buildSmartRouterTextProbeRequest(ctx, &account, chat)
+	require.NoError(t, err)
+	chatBody, err := io.ReadAll(chatReq.Body)
+	require.NoError(t, err)
+	require.Equal(t, "high", gjson.GetBytes(chatBody, "reasoning_effort").String())
+
+	var probeEfforts []bool
+	gateway.runTextProbeForAccount(ctx, time.Now(), &account, target, false, func(_ context.Context, _ *Account, t smartRouterTextProbeTarget) smartRouterTextProbeObservation {
+		probeEfforts = append(probeEfforts, t.highReasoning)
+		if !t.highReasoning {
+			return smartRouterTextProbeObservation{outcome: textProbeHealthy, elapsed: 20*time.Second + time.Nanosecond}
+		}
+		return smartRouterTextProbeObservation{outcome: textProbeSlow, elapsed: time.Minute}
+	})
+	require.Equal(t, []bool{false, true}, probeEfforts)
+	require.True(t, gateway.IsSmartRouterTextProbePaused(account.ID))
+	selection, _, err := gateway.SelectAccountWithScheduler(ctx, nil, "", "", "gpt-beta", nil, OpenAIUpstreamTransportAny, false)
+	require.ErrorIs(t, err, ErrNoAvailableAccounts)
+	require.Nil(t, selection)
+	selection, _, err = gateway.SelectAccountWithSchedulerForImages(ctx, nil, "", "gpt-image-2", nil, OpenAIImagesCapabilityBasic)
+	require.NoError(t, err)
+	require.NotNil(t, selection)
+	require.Equal(t, account.ID, selection.Account.ID)
+	if selection.ReleaseFunc != nil {
+		selection.ReleaseFunc()
+	}
+
+	probes := 0
+	gateway.httpUpstream = smartRouterTextProbeMockUpstream{do: func(req *http.Request, _ int64) (*http.Response, error) {
+		probes++
+		deadline, ok := req.Context().Deadline()
+		require.True(t, ok)
+		require.InDelta(t, float64(time.Minute), float64(time.Until(deadline)), float64(time.Second))
+		body, err := io.ReadAll(req.Body)
+		require.NoError(t, err)
+		require.Equal(t, "gpt-alpha", gjson.GetBytes(body, "model").String(), "recovery rechecks the model that triggered the pause")
+		require.Equal(t, "high", gjson.GetBytes(body, "reasoning.effort").String())
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("data: {\"type\":\"response.output_text.delta\",\"delta\":\"125\"}\n\n"))}, nil
+	}}
+	repo := &smartRouterTextProbeAccountTestRepo{accounts: []Account{account}}
+	worker := NewSmartRouterCalibrationService(repo, gateway, nil, cfg)
+	worker.textProbeUsage = &smartRouterTextProbeUsageTestRepo{models: []usagestats.ModelStat{{Model: "gpt-beta", Requests: 25}}}
+	worker.runTextProbeRound(ctx, nil)
+	require.Equal(t, 1, probes, "paused high-reasoning routes perform only the high recheck")
+	require.False(t, gateway.IsSmartRouterTextProbePaused(account.ID))
+}
+
 func TestSmartRouterTextProbeRequalifiesChangedMapping(t *testing.T) {
 	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{
 		"model_mapping": map[string]any{"fast": "gpt-alpha", "gpt-image-2": "gpt-beta"},

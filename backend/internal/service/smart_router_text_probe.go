@@ -23,8 +23,11 @@ import (
 )
 
 const (
-	smartRouterTextProbeInterval = 10 * time.Minute
-	smartRouterTextProbeWorkers  = 8
+	smartRouterTextProbeInterval          = 10 * time.Minute
+	smartRouterTextProbeWorkers           = 8
+	smartRouterTextProbeConfirmationAfter = 20 * time.Second
+	smartRouterTextProbeShortLimit        = 30 * time.Second
+	smartRouterTextProbeHighTimeout       = 60 * time.Second
 )
 
 type smartRouterTextProbeUsage interface {
@@ -35,6 +38,18 @@ type smartRouterTextProbeTarget struct {
 	model         string
 	upstreamModel string
 	endpoint      string
+	highReasoning bool
+}
+
+func (target smartRouterTextProbeTarget) timeout(short int) time.Duration {
+	if target.highReasoning {
+		return smartRouterTextProbeHighTimeout
+	}
+	return smartRouterTextProbeShortTimeout(short)
+}
+
+func smartRouterTextProbeShortTimeout(seconds int) time.Duration {
+	return min(time.Duration(seconds)*time.Second, smartRouterTextProbeShortLimit)
 }
 
 func resolveSmartRouterTextProbeTarget(account *Account, model string) smartRouterTextProbeTarget {
@@ -156,7 +171,7 @@ func (s *SmartRouterCalibrationService) runTextProbeRound(ctx context.Context, r
 		topModel = ranking[0]
 	}
 	slog.Info("smart_router_text_probe_round", "round_at", now, "top_model", topModel, "ranked_models", len(ranking), "ranking_refreshed", rankingRefreshed,
-		"active_accounts", len(accounts), "interval_seconds", int(smartRouterTextProbeInterval.Seconds()), "timeout_seconds", s.cfg.Gateway.SmartRouter.TextProbeTimeoutSeconds)
+		"active_accounts", len(accounts), "interval_seconds", int(smartRouterTextProbeInterval.Seconds()), "timeout_seconds", int(smartRouterTextProbeShortTimeout(s.cfg.Gateway.SmartRouter.TextProbeTimeoutSeconds).Seconds()))
 	var probes errgroup.Group
 	probes.SetLimit(smartRouterTextProbeWorkers)
 	for i := range accounts {
@@ -174,28 +189,64 @@ func (s *SmartRouterCalibrationService) runTextProbeRound(ctx context.Context, r
 			continue
 		}
 		target := resolveSmartRouterTextProbeTarget(account, model)
+		target.highReasoning = quarantined.highReasoning
 		probes.Go(func() error {
-			started := time.Now()
-			observation := s.gateway.probeSmartRouterTextFirstOutput(ctx, account, target)
-			if ctx.Err() == nil {
-				action := s.gateway.applySmartRouterTextProbe(account.ID, target, observation.outcome)
-				outputMillis := any(nil)
-				if observation.outcome == textProbeHealthy {
-					outputMillis = observation.elapsedMillis
-				}
-				level := slog.LevelInfo
-				if action == "paused" {
-					level = slog.LevelWarn
-				}
-				slog.Log(ctx, level, "smart_router_text_probe_result", "round_at", now, "account_id", account.ID, "model", target.model, "upstream_model", target.upstreamModel,
-					"probe_endpoint", target.endpoint, "status_code", observation.statusCode, "probe_elapsed_ms", time.Since(started).Milliseconds(),
-					"first_output_ms", outputMillis, "outcome", observation.outcome, "action", action, "rechecking", quarantined.model != "", "paused", s.gateway.IsSmartRouterTextProbePaused(account.ID))
-			}
+			s.gateway.runTextProbeForAccount(ctx, now, account, target, quarantined.model != "", s.gateway.probeSmartRouterTextFirstOutput)
 			return nil
 		})
 	}
 	_ = probes.Wait()
 	return ranking
+}
+
+func (s *OpenAIGatewayService) runTextProbeForAccount(
+	ctx context.Context,
+	roundAt time.Time,
+	account *Account,
+	target smartRouterTextProbeTarget,
+	rechecking bool,
+	probe func(context.Context, *Account, smartRouterTextProbeTarget) smartRouterTextProbeObservation,
+) {
+	started := time.Now()
+	observation := probe(ctx, account, target)
+	if ctx.Err() != nil {
+		return
+	}
+	if target.needsHighConfirmation(observation) {
+		s.logTextProbeResult(ctx, roundAt, account.ID, target, observation, time.Since(started), "high_confirmation", rechecking)
+		target.highReasoning = true
+		started = time.Now()
+		observation = probe(ctx, account, target)
+		if ctx.Err() != nil {
+			return
+		}
+	}
+	action := s.applySmartRouterTextProbe(account.ID, target, observation.outcome)
+	s.logTextProbeResult(ctx, roundAt, account.ID, target, observation, time.Since(started), action, rechecking)
+}
+
+func (target smartRouterTextProbeTarget) needsHighConfirmation(observation smartRouterTextProbeObservation) bool {
+	return !target.highReasoning && observation.outcome == textProbeHealthy &&
+		observation.elapsed > smartRouterTextProbeConfirmationAfter && observation.elapsed <= smartRouterTextProbeShortLimit
+}
+
+func (s *OpenAIGatewayService) logTextProbeResult(ctx context.Context, roundAt time.Time, accountID int64, target smartRouterTextProbeTarget, observation smartRouterTextProbeObservation, elapsed time.Duration, action string, rechecking bool) {
+	var outputMillis any
+	if observation.outcome == textProbeHealthy {
+		outputMillis = observation.elapsed.Milliseconds()
+	}
+	effort := "default"
+	if target.highReasoning {
+		effort = "high"
+	}
+	level := slog.LevelInfo
+	if action == "paused" {
+		level = slog.LevelWarn
+	}
+	slog.Log(ctx, level, "smart_router_text_probe_result", "round_at", roundAt, "account_id", accountID, "model", target.model, "upstream_model", target.upstreamModel,
+		"probe_endpoint", target.endpoint, "reasoning_effort", effort, "timeout_seconds", int(target.timeout(s.cfg.Gateway.SmartRouter.TextProbeTimeoutSeconds).Seconds()),
+		"status_code", observation.statusCode, "probe_elapsed_ms", elapsed.Milliseconds(), "first_output_ms", outputMillis, "outcome", observation.outcome,
+		"action", action, "rechecking", rechecking, "paused", s.IsSmartRouterTextProbePaused(accountID))
 }
 
 type smartRouterTextProbeOutcome string
@@ -274,7 +325,7 @@ func (s *OpenAIGatewayService) excludeSmartRouterTextProbeAccounts(excluded map[
 // Use the normal authentication, upstream request builder and transport, but do
 // not report the synthetic attempt to usage or the account-wide rate limiter.
 func (s *OpenAIGatewayService) probeSmartRouterTextFirstOutput(ctx context.Context, account *Account, target smartRouterTextProbeTarget) (observation smartRouterTextProbeObservation) {
-	timeout := time.Duration(s.cfg.Gateway.SmartRouter.TextProbeTimeoutSeconds) * time.Second
+	timeout := target.timeout(s.cfg.Gateway.SmartRouter.TextProbeTimeoutSeconds)
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := s.buildSmartRouterTextProbeRequest(probeCtx, account, target)
@@ -302,14 +353,14 @@ func (s *OpenAIGatewayService) probeSmartRouterTextFirstOutput(ctx context.Conte
 	default:
 		observation.outcome = textProbeInconclusive
 	}
-	observation.elapsedMillis = time.Since(started).Milliseconds()
+	observation.elapsed = time.Since(started)
 	return observation
 }
 
 type smartRouterTextProbeObservation struct {
-	outcome       smartRouterTextProbeOutcome
-	statusCode    int
-	elapsedMillis int64
+	outcome    smartRouterTextProbeOutcome
+	statusCode int
+	elapsed    time.Duration
 }
 
 func (s *OpenAIGatewayService) buildSmartRouterTextProbeRequest(ctx context.Context, account *Account, target smartRouterTextProbeTarget) (*http.Request, error) {
@@ -317,13 +368,20 @@ func (s *OpenAIGatewayService) buildSmartRouterTextProbeRequest(ctx context.Cont
 	if err != nil {
 		return nil, err
 	}
-	const prompt = "Reply with only OK."
+	prompt := "Reply with only OK."
+	if target.highReasoning {
+		prompt = "Compute (19 * 7) - 8. Reply with the integer only."
+	}
 	if target.endpoint == "/v1/chat/completions" {
 		url, err := s.openAIChatCompletionsTargetURL(account)
 		if err != nil {
 			return nil, err
 		}
-		body, _ := json.Marshal(createOpenAIChatCompletionsTestPayload(target.upstreamModel, prompt))
+		payload := createOpenAIChatCompletionsTestPayload(target.upstreamModel, prompt)
+		if target.highReasoning {
+			payload["reasoning_effort"] = "high"
+		}
+		body, _ := json.Marshal(payload)
 		req, err := http.NewRequestWithContext(WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileOpenAI), http.MethodPost, url, bytes.NewReader(body))
 		if err != nil {
 			return nil, err
@@ -336,6 +394,9 @@ func (s *OpenAIGatewayService) buildSmartRouterTextProbeRequest(ctx context.Cont
 	}
 	payload := createOpenAITestPayload(target.upstreamModel, account.UsesOpenAICodexProtocol())
 	payload["instructions"] = prompt
+	if target.highReasoning {
+		payload["reasoning"] = map[string]string{"effort": "high"}
+	}
 	body, _ := json.Marshal(payload)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body)).WithContext(ctx)

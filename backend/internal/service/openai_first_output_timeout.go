@@ -28,9 +28,72 @@ const (
 )
 
 var (
-	errOpenAIFirstOutputStageLimit   = errors.New("openai first-output staging limit exceeded")
-	errOpenAIFirstOutputScannerLimit = errors.New("openai pre-output scanner token limit exceeded")
+	errOpenAIFirstOutputStageLimit               = errors.New("openai first-output staging limit exceeded")
+	errOpenAIFirstOutputScannerLimit             = errors.New("openai pre-output scanner token limit exceeded")
+	ErrOpenAIResponsesFirstOutputBudgetExhausted = errors.New("responses first-output budget exhausted")
 )
+
+type openAIResponsesFirstOutputBudgetKey struct{}
+
+type openAIResponsesFirstOutputBudget struct {
+	deadline  time.Time
+	timeout   time.Duration
+	inherited bool
+}
+
+// OpenAIResponsesFirstOutputBudget selects the request-wide threshold after the
+// ingress effort policy and channel model mapping have been applied.
+func (s *OpenAIGatewayService) OpenAIResponsesFirstOutputBudget(account *Account, requestedModel, forwardModel string, body []byte) time.Duration {
+	if account == nil || !account.IsOpenAI() {
+		return 0
+	}
+	mappedModel := account.GetMappedModel(firstNonEmpty(forwardModel, requestedModel))
+	upstreamModel := normalizeOpenAIModelForUpstream(account, mappedModel)
+	if !isSmartRouterGPTTextModel(upstreamModel) {
+		return 0
+	}
+	effort := extractOpenAIReasoningEffortFromBody(body, upstreamModel, mappedModel, forwardModel, requestedModel)
+	if effort != nil {
+		return s.openAIFirstOutputTimeout(*effort)
+	}
+	return s.openAIFirstOutputTimeout("")
+}
+
+// WithOpenAIResponsesFirstOutputBudget carries the deadline without imposing a
+// context deadline on the response stream after its first output.
+func WithOpenAIResponsesFirstOutputBudget(ctx context.Context, deadline time.Time, timeout time.Duration, inherited bool) context.Context {
+	return context.WithValue(ctx, openAIResponsesFirstOutputBudgetKey{}, openAIResponsesFirstOutputBudget{deadline: deadline, timeout: timeout, inherited: inherited})
+}
+
+func openAIResponsesFirstOutputBudgetFromContext(ctx context.Context) openAIResponsesFirstOutputBudget {
+	if ctx == nil {
+		return openAIResponsesFirstOutputBudget{}
+	}
+	budget, _ := ctx.Value(openAIResponsesFirstOutputBudgetKey{}).(openAIResponsesFirstOutputBudget)
+	return budget
+}
+
+func (b openAIResponsesFirstOutputBudget) expired() bool {
+	return !b.deadline.IsZero() && !time.Now().Before(b.deadline)
+}
+
+func (b openAIResponsesFirstOutputBudget) preparationContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if b.deadline.IsZero() {
+		return ctx, func() {}
+	}
+	return context.WithDeadline(ctx, b.deadline)
+}
+
+func (s *OpenAIGatewayService) getOpenAIHTTPAccessToken(ctx context.Context, account *Account) (string, error) {
+	budget := openAIResponsesFirstOutputBudgetFromContext(ctx)
+	authCtx, cancel := budget.preparationContext(ctx)
+	defer cancel()
+	token, _, err := s.GetAccessToken(authCtx, account)
+	if budget.expired() {
+		return "", ErrOpenAIResponsesFirstOutputBudgetExhausted
+	}
+	return token, err
+}
 
 type openAIFirstOutputStage struct {
 	limit      int64
@@ -285,13 +348,32 @@ func (s *OpenAIGatewayService) newOpenAIFirstOutputTimeoutError(
 	}
 }
 
+func (s *OpenAIGatewayService) openAIHTTPFirstOutputTimeoutError(
+	ctx context.Context, c *gin.Context, account *Account, startTime time.Time,
+	model, effort string, timeout time.Duration, phase string, headers http.Header,
+) error {
+	if openAIResponsesFirstOutputBudgetFromContext(ctx).inherited {
+		// A fallback received less than the configured wait. This deadline does
+		// not measure the fallback account's health or indicate a route failure.
+		return ErrOpenAIResponsesFirstOutputBudgetExhausted
+	}
+	return s.newOpenAIFirstOutputTimeoutError(ctx, c, account, opsUpstreamProxyID(account), opsUpstreamProxyName(account),
+		startTime, model, effort, timeout, phase, headers)
+}
+
 type openAIFirstOutputHeaderGuard struct {
 	cancel  context.CancelFunc
 	release context.CancelFunc
 	timer   *time.Timer
-	fired   chan struct{}
+	state   atomic.Uint32
 	once    sync.Once
 }
+
+const (
+	openAIFirstOutputDeadlinePending uint32 = iota
+	openAIFirstOutputDeadlineExpired
+	openAIFirstOutputDeadlineStopped
+)
 
 func newOpenAIFirstOutputHeaderGuard(
 	ctx context.Context,
@@ -299,29 +381,33 @@ func newOpenAIFirstOutputHeaderGuard(
 	deadline time.Time,
 ) (context.Context, *openAIFirstOutputHeaderGuard) {
 	guardedCtx, cancel := context.WithCancel(ctx)
-	guard := &openAIFirstOutputHeaderGuard{cancel: cancel, release: release, fired: make(chan struct{})}
+	guard := &openAIFirstOutputHeaderGuard{cancel: cancel, release: release}
 	remaining := time.Until(deadline)
 	if remaining <= 0 {
 		remaining = time.Nanosecond
 	}
 	guard.timer = time.AfterFunc(remaining, func() {
-		close(guard.fired)
-		cancel()
+		if guard.state.CompareAndSwap(openAIFirstOutputDeadlinePending, openAIFirstOutputDeadlineExpired) {
+			cancel()
+		}
 	})
 	return guardedCtx, guard
 }
 
 func (g *openAIFirstOutputHeaderGuard) stopHeaderWait() bool {
-	if g.timer.Stop() {
-		return false
+	if g.state.CompareAndSwap(openAIFirstOutputDeadlinePending, openAIFirstOutputDeadlineStopped) {
+		g.timer.Stop()
 	}
-	<-g.fired
-	return true
+	return g.timedOut()
+}
+
+func (g *openAIFirstOutputHeaderGuard) timedOut() bool {
+	return g != nil && g.state.Load() == openAIFirstOutputDeadlineExpired
 }
 
 func (g *openAIFirstOutputHeaderGuard) close() {
 	g.once.Do(func() {
-		g.timer.Stop()
+		g.stopHeaderWait()
 		g.cancel()
 		g.release()
 	})

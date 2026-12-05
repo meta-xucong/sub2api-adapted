@@ -20,6 +20,10 @@ import (
 
 // Forward forwards request to OpenAI API
 func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
+	firstOutputBudget := openAIResponsesFirstOutputBudgetFromContext(ctx)
+	if firstOutputBudget.expired() {
+		return nil, ErrOpenAIResponsesFirstOutputBudgetExhausted
+	}
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)
 	if shouldRouteResponsesViaChatCompletions(c, account) {
@@ -34,8 +38,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	clearOpenAIResponsesClientToolMapping(c)
 	clearOpenAIResponsesNamespaceNames(c)
 	setCodexToolNameReverse(c, nil)
-	if _, err := s.prepareCodexAccountIdentitySource(ctx, c, account); err != nil {
-		return nil, err
+	identityCtx, cancelIdentity := firstOutputBudget.preparationContext(ctx)
+	_, identityErr := s.prepareCodexAccountIdentitySource(identityCtx, c, account)
+	cancelIdentity()
+	if firstOutputBudget.expired() {
+		return nil, ErrOpenAIResponsesFirstOutputBudgetExhausted
+	}
+	if identityErr != nil {
+		return nil, identityErr
 	}
 	startTime := time.Now()
 	// 固定渠道映射后的请求级 canonical body；账号 normalize/strip 不得改写跨 failover hint。
@@ -779,7 +789,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		imageQuality = imageCfg.Quality
 	}
 	// Get access token
-	token, _, err := s.GetAccessToken(ctx, account)
+	token, err := s.getOpenAIHTTPAccessToken(ctx, account)
 	if err != nil {
 		return nil, err
 	}
@@ -1029,8 +1039,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		reasoningEffortValue = *reasoningEffort
 	}
 	firstOutputTimeout := time.Duration(0)
+	firstOutputDeadline := firstOutputBudget.deadline
 	if reqStream && account.Platform == PlatformOpenAI {
 		firstOutputTimeout = s.openAIFirstOutputTimeout(reasoningEffortValue)
+		if firstOutputDeadline.IsZero() {
+			firstOutputDeadline = startTime.Add(firstOutputTimeout)
+		} else {
+			firstOutputTimeout = firstOutputBudget.timeout
+		}
 	}
 
 	httpInvalidEncryptedContentRetryTried := false
@@ -1038,12 +1054,15 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	agentTaskRecoveryTried := false
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
 	for {
+		if firstOutputBudget.expired() {
+			return nil, ErrOpenAIResponsesFirstOutputBudgetExhausted
+		}
 		// Build upstream request
 		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 		var headerGuard *openAIFirstOutputHeaderGuard
 		if firstOutputTimeout > 0 {
 			upstreamCtx, headerGuard = newOpenAIFirstOutputHeaderGuard(
-				upstreamCtx, releaseUpstreamCtx, startTime.Add(firstOutputTimeout),
+				upstreamCtx, releaseUpstreamCtx, firstOutputDeadline,
 			)
 		}
 		upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, body, token, reqStream, promptCacheKey, isCodexCLI)
@@ -1067,14 +1086,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		upstreamStart := time.Now()
 		resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
-		if headerGuard != nil && headerGuard.stopHeaderWait() {
+		guardErrorBody := headerGuard != nil && resp != nil && resp.StatusCode >= 400 && !firstOutputBudget.deadline.IsZero()
+		if headerGuard.timedOut() || (headerGuard != nil && !guardErrorBody && headerGuard.stopHeaderWait()) {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
 			}
 			headerGuard.close()
-			return nil, s.newOpenAIFirstOutputTimeoutError(
-				ctx, c, account, opsUpstreamProxyID(account), opsUpstreamProxyName(account),
-				startTime, originalModel, reasoningEffortValue,
+			return nil, s.openAIHTTPFirstOutputTimeoutError(
+				ctx, c, account, startTime, originalModel, reasoningEffortValue,
 				firstOutputTimeout, "response_headers", nil,
 			)
 		}
@@ -1097,6 +1116,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		// Handle error response
 		if resp.StatusCode >= 400 {
 			respBody := s.readUpstreamErrorBody(resp)
+			if guardErrorBody && headerGuard.stopHeaderWait() {
+				_ = resp.Body.Close()
+				return nil, s.openAIHTTPFirstOutputTimeoutError(ctx, c, account, startTime, originalModel, reasoningEffortValue, firstOutputTimeout, "response_error_body", resp.Header)
+			}
 			_ = resp.Body.Close()
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
@@ -1106,8 +1129,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			if !agentTaskRecoveryTried && s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
 				agentTaskRecoveryTried = true
 				expectedTaskID := account.GetCredential("task_id")
-				if err := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); err != nil {
-					return nil, fmt.Errorf("agent identity task recovery failed: %w", err)
+				recoveryCtx, cancelRecovery := firstOutputBudget.preparationContext(ctx)
+				recoveryErr := s.recoverAgentIdentityTask(recoveryCtx, account, expectedTaskID)
+				cancelRecovery()
+				if firstOutputBudget.expired() {
+					return nil, ErrOpenAIResponsesFirstOutputBudgetExhausted
+				}
+				if recoveryErr != nil {
+					return nil, fmt.Errorf("agent identity task recovery failed: %w", recoveryErr)
 				}
 				continue
 			}

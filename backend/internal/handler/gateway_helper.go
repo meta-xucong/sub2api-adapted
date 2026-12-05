@@ -359,7 +359,11 @@ func (h *ConcurrencyHelper) waitForSlotWithPing(c *gin.Context, slotType string,
 
 // waitForSlotWithPingTimeout waits for a concurrency slot with a custom timeout.
 func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType string, id int64, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool, tryImmediate bool) (func(), error) {
-	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
+	return h.waitForSlotWithPingTimeoutContext(c.Request.Context(), c, slotType, id, maxConcurrency, timeout, isStream, streamStarted, tryImmediate)
+}
+
+func (h *ConcurrencyHelper) waitForSlotWithPingTimeoutContext(parent context.Context, c *gin.Context, slotType string, id int64, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool, tryImmediate bool) (func(), error) {
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	acquireSlot := func() (*service.AcquireResult, error) {

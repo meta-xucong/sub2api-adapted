@@ -16,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 )
 
@@ -187,7 +188,16 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	// 字段，上游 400 "The `reasoning_content` in the thinking mode must be
 	// passed back to the API"。在共用出站点补空格占位，真实明文不覆盖。
 	body = ensureDeepSeekChatReasoningPlaceholders(account, body)
+	budget := openAIResponsesFirstOutputBudgetFromContext(ctx)
+	if budget.expired() {
+		return nil, ErrOpenAIResponsesFirstOutputBudgetExhausted
+	}
 	upstreamCtx, releaseUpstreamCtx := newUpstreamDrainContext(ctx, upstreamCancelDrainTimeout)
+	var firstOutputGuard *openAIFirstOutputHeaderGuard
+	if stream && !budget.deadline.IsZero() {
+		upstreamCtx, firstOutputGuard = newOpenAIFirstOutputHeaderGuard(upstreamCtx, releaseUpstreamCtx, budget.deadline)
+		releaseUpstreamCtx = firstOutputGuard.close
+	}
 	upstreamReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
 		releaseUpstreamCtx()
@@ -238,13 +248,31 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
+	startTime := time.Now()
 	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+	if firstOutputGuard.timedOut() {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		releaseUpstreamCtx()
+		return nil, s.openAIHTTPFirstOutputTimeoutError(ctx, c, account, startTime, gjson.GetBytes(body, "model").String(), gjson.GetBytes(body, "reasoning_effort").String(), budget.timeout, "response_headers", nil)
+	}
 	if err != nil {
 		releaseUpstreamCtx()
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 	}
 	resp.Body = &upstreamReleaseBody{ReadCloser: resp.Body, release: releaseUpstreamCtx}
+	if firstOutputGuard != nil {
+		resp.Body = &openAIResponsesCCFirstOutputBody{ReadCloser: resp.Body, guard: firstOutputGuard, ctx: ctx, account: account}
+	}
 	return resp, nil
+}
+
+type openAIResponsesCCFirstOutputBody struct {
+	io.ReadCloser
+	guard   *openAIFirstOutputHeaderGuard
+	ctx     context.Context
+	account *Account
 }
 
 // ccStreamScanState 是 scanCCStream 返回的读取状态快照。

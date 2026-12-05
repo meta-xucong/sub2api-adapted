@@ -340,7 +340,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	}
 
 	// Get access token
-	token, _, err := s.GetAccessToken(ctx, account)
+	token, err := s.getOpenAIHTTPAccessToken(ctx, account)
 	if err != nil {
 		return nil, err
 	}
@@ -363,31 +363,65 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	responseID := ""
 	imageCount := 0
 	var imageOutputSizes []string
+	firstOutputBudget := openAIResponsesFirstOutputBudgetFromContext(ctx)
+	firstOutputEffort := ""
+	if reasoningEffort != nil {
+		firstOutputEffort = *reasoningEffort
+	}
 	for {
+		if firstOutputBudget.expired() {
+			return nil, ErrOpenAIResponsesFirstOutputBudgetExhausted
+		}
 		actualModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 		if actualModel == "" {
 			actualModel = reqModel
 		}
 		SetOpsUpstreamModel(c, actualModel)
 		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
+		var firstOutputGuard *openAIFirstOutputHeaderGuard
+		if reqStream && account.Platform == PlatformOpenAI && !firstOutputBudget.deadline.IsZero() {
+			upstreamCtx, firstOutputGuard = newOpenAIFirstOutputHeaderGuard(upstreamCtx, releaseUpstreamCtx, firstOutputBudget.deadline)
+		}
 		upstreamReq, buildErr := s.buildUpstreamRequestOpenAIPassthrough(upstreamCtx, c, account, body, token)
-		releaseUpstreamCtx()
+		if firstOutputGuard == nil {
+			releaseUpstreamCtx()
+		}
 		if buildErr != nil {
+			if firstOutputGuard != nil {
+				firstOutputGuard.close()
+			}
 			return nil, buildErr
 		}
 
 		upstreamStart := time.Now()
 		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
+		if firstOutputGuard.timedOut() {
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			firstOutputGuard.close()
+			return nil, s.openAIHTTPFirstOutputTimeoutError(ctx, c, account, startTime, reqModel, firstOutputEffort, firstOutputBudget.timeout, "response_headers", nil)
+		}
 		if err != nil {
+			if firstOutputGuard != nil {
+				firstOutputGuard.close()
+			}
 			// Transport-level failure (proxy/DNS/TCP/TLS — no HTTP response). Convert to
 			// a failover so the handler switches to a healthy account.
 			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, true)
+		}
+		if firstOutputGuard != nil {
+			resp.Body = &openAIRequestContextReadCloser{ReadCloser: resp.Body, cleanup: firstOutputGuard.close}
 		}
 		if resp.StatusCode >= 400 {
 			// Peek only to identify an invalid task. Restore the body so the existing
 			// passthrough error handling sees the same response after recovery fails.
 			probeBody := s.readUpstreamErrorBody(resp)
+			if firstOutputGuard != nil && firstOutputGuard.stopHeaderWait() {
+				_ = resp.Body.Close()
+				return nil, s.openAIHTTPFirstOutputTimeoutError(ctx, c, account, startTime, reqModel, firstOutputEffort, firstOutputBudget.timeout, "response_error_body", resp.Header)
+			}
 			_ = resp.Body.Close()
 			resp.Body = io.NopCloser(bytes.NewReader(probeBody))
 			if retryBody, reason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, body, probeBody); retryErr != nil {
@@ -400,7 +434,13 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			if !agentTaskRecoveryTried && s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, probeBody) {
 				agentTaskRecoveryTried = true
 				expectedTaskID := account.GetCredential("task_id")
-				if recoveryErr := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); recoveryErr != nil {
+				recoveryCtx, cancelRecovery := firstOutputBudget.preparationContext(ctx)
+				recoveryErr := s.recoverAgentIdentityTask(recoveryCtx, account, expectedTaskID)
+				cancelRecovery()
+				if firstOutputBudget.expired() {
+					return nil, ErrOpenAIResponsesFirstOutputBudgetExhausted
+				}
+				if recoveryErr != nil {
 					return nil, fmt.Errorf("agent identity task recovery failed: %w", recoveryErr)
 				}
 				continue
@@ -448,7 +488,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		}
 
 		if reqStream {
-			result, handleErr := s.handleStreamingResponsePassthrough(ctx, resp, c, account, startTime, reqModel, upstreamPassthroughModel)
+			result, handleErr := s.handleStreamingResponsePassthroughWithFirstOutputGuard(ctx, resp, c, account, startTime, reqModel, upstreamPassthroughModel, firstOutputEffort, firstOutputGuard)
 			if handleErr != nil {
 				if errors.Is(handleErr, ErrOpenAIImageGenerationOutputMissing) && result != nil && result.usage != nil {
 					return &OpenAIForwardResult{RequestID: resp.Header.Get("x-request-id"), ResponseID: result.responseID, Usage: *result.usage, Model: reqModel, UpstreamModel: upstreamPassthroughModel, Stream: true, ResponseHeaders: resp.Header, Duration: time.Since(startTime)}, handleErr
@@ -1864,6 +1904,18 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	originalModel string,
 	mappedModel string,
 ) (*openaiStreamingResultPassthrough, error) {
+	return s.handleStreamingResponsePassthroughWithFirstOutputGuard(ctx, resp, c, account, startTime, originalModel, mappedModel, "", nil)
+}
+
+func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithFirstOutputGuard(
+	ctx context.Context,
+	resp *http.Response,
+	c *gin.Context,
+	account *Account,
+	startTime time.Time,
+	originalModel, mappedModel, reasoningEffort string,
+	firstOutputGuard *openAIFirstOutputHeaderGuard,
+) (*openaiStreamingResultPassthrough, error) {
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
@@ -2012,7 +2064,12 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			imageOutputSizes: imageCounter.Sizes(),
 		}
 	}
+	firstOutputTimeoutError := func() error {
+		budget := openAIResponsesFirstOutputBudgetFromContext(ctx)
+		return s.openAIHTTPFirstOutputTimeoutError(ctx, c, account, startTime, originalModel, reasoningEffort, budget.timeout, "semantic_output", resp.Header)
+	}
 
+	firstOutputEventPending := false
 	for documentScanner.Scan() {
 		line := documentScanner.Text()
 		if eventType, ok := extractOpenAISSEEventLine(line); ok {
@@ -2228,6 +2285,20 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				continue
 			}
 		}
+		if firstOutputGuard != nil && !failureDelivered && !suppressCurrentEvent {
+			firstOutputEventPending = firstOutputEventPending || lineStartsClientOutput
+			if line != "" || !firstOutputEventPending {
+				if !clientDisconnected {
+					pendingLines = append(pendingLines, line)
+				}
+				continue
+			}
+			if firstOutputGuard.stopHeaderWait() {
+				return resultWithUsage(), firstOutputTimeoutError()
+			}
+			firstOutputGuard = nil
+			lineStartsClientOutput = true
+		}
 
 		if !clientDisconnected && !failureDelivered && !suppressCurrentEvent {
 			if !clientOutputStarted && !lineStartsClientOutput {
@@ -2266,6 +2337,20 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		// 必须继续读取，不适用提前结束。
 		if (sawDone || sawTerminalEvent) && line == "" && (!codexFailureTerminal || !sawBareError) {
 			break
+		}
+	}
+	if firstOutputGuard.timedOut() {
+		return resultWithUsage(), firstOutputTimeoutError()
+	}
+	if firstOutputGuard != nil && firstOutputEventPending && documentScanner.Err() == nil && !suppressCurrentEvent {
+		if firstOutputGuard.stopHeaderWait() {
+			return resultWithUsage(), firstOutputTimeoutError()
+		}
+		stopKeepalive()
+		if !clientDisconnected && writePendingLines() {
+			clientOutputStarted = true
+			flushPending = true
+			flushPendingOutput()
 		}
 	}
 	ensureResponseFailedTerminal()

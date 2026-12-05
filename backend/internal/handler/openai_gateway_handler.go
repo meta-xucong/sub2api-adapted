@@ -736,6 +736,23 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// token 计费部分仍受利润门保护，独立图片/视频端点才在门外。
 	pricingCtx, pricingAt := h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
 	c.Request = c.Request.WithContext(pricingCtx)
+	firstOutputBudget := time.Duration(0)
+	budgetEligible := reqStream && requestPlatform == service.PlatformOpenAI && !imageIntent && !responsesImageBridge && !compactScheduling && !needsResponses
+	var firstOutputDeadline time.Time
+	var firstOutputRoutingCtx context.Context
+	cancelRouting := func() {}
+	defer func() { cancelRouting() }()
+	firstOutputBudgetExpired := func() bool {
+		return !firstOutputDeadline.IsZero() && !time.Now().Before(firstOutputDeadline)
+	}
+	writeFirstOutputTimeout := func() {
+		if !failoverClientGone(c) {
+			const message = "Upstream produced no output before the request deadline"
+			reqLog.Info("openai.responses_first_output_budget_exhausted", zap.Duration("budget", firstOutputBudget), zap.Int("account_switch_count", switchCount))
+			service.SetOpsUpstreamError(c, http.StatusGatewayTimeout, message, "")
+			h.handleStreamingAwareErrorWithCode(c, http.StatusGatewayTimeout, "upstream_error", "first_output_timeout", message, streamStarted || c.Writer.Written(), false)
+		}
+	}
 
 	for {
 		// Streaming Forward intentionally detaches the upstream request so usage can
@@ -743,6 +760,14 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		// account attempt so a canceled request never starts a failover replay.
 		if !openAIRequestAllowsFailoverReplay(c) {
 			return
+		}
+		if firstOutputBudgetExpired() {
+			writeFirstOutputTimeout()
+			return
+		}
+		routingCtx := c.Request.Context()
+		if firstOutputRoutingCtx != nil {
+			routingCtx = firstOutputRoutingCtx
 		}
 		// Select account supporting the requested model
 		reqLog.Debug("openai.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
@@ -761,7 +786,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			)
 		} else {
 			selection, scheduleDecision, err = h.gatewayService.SelectAccountWithSchedulerForCapability(
-				c.Request.Context(),
+				routingCtx,
 				apiKey.GroupID,
 				previousResponseID,
 				sessionHash,
@@ -774,6 +799,13 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				!imageIntent,
 				requestPlatform,
 			)
+		}
+		if firstOutputBudgetExpired() {
+			if selection != nil && selection.ReleaseFunc != nil {
+				selection.ReleaseFunc()
+			}
+			writeFirstOutputTimeout()
+			return
 		}
 		if err != nil {
 			if failoverClientGone(c) {
@@ -859,7 +891,13 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		reqLog.Debug("openai.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 
-		accountReleaseFunc, slotResult := h.acquireResponsesAccountSlot(c, apiKey.GroupID, sessionHash, selection, reqStream, &streamStarted, reqLog)
+		accountReleaseFunc, slotResult := h.acquireOpenAIAccountSlot(routingCtx, c, apiKey.GroupID, sessionHash, selection, reqStream, &streamStarted, reqLog, func(status int, errType, code, message string) {
+			if firstOutputBudgetExpired() {
+				writeFirstOutputTimeout()
+				return
+			}
+			h.handleStreamingAwareErrorWithCode(c, status, errType, code, message, streamStarted, false)
+		})
 		if slotResult == openAISlotAcquireTextPaused {
 			failedAccountIDs[account.ID] = struct{}{}
 			continue
@@ -874,6 +912,13 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			continue
 		}
 		if slotResult != openAISlotAcquireOK {
+			return
+		}
+		if firstOutputBudgetExpired() {
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
+			}
+			writeFirstOutputTimeout()
 			return
 		}
 
@@ -913,6 +958,17 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		// Forward request
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 		forwardStart := time.Now()
+		if budgetEligible && firstOutputDeadline.IsZero() {
+			firstOutputBudget = h.gatewayService.OpenAIResponsesFirstOutputBudget(account, reqModel, forwardModel, forwardBody)
+		}
+		if firstOutputBudget > 0 {
+			inherited := !firstOutputDeadline.IsZero()
+			if !inherited {
+				firstOutputDeadline = forwardStart.Add(firstOutputBudget)
+				firstOutputRoutingCtx, cancelRouting = context.WithDeadline(c.Request.Context(), firstOutputDeadline)
+			}
+			attemptCtx = service.WithOpenAIResponsesFirstOutputBudget(attemptCtx, firstOutputDeadline, firstOutputBudget, inherited)
+		}
 		// 用扣除非语义心跳字节的口径快照：心跳注释不构成语义响应，
 		// 不能因心跳字节变化而放弃 failover 换号（#3887）。
 		writerSizeBeforeForward := service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
@@ -949,6 +1005,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			cyberBlockBodyHTTP = sessionHashBody
 		}
 		h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil, cyberBlockBodyHTTP, clientRequestedUsageFields(c, channelMapping, reqModel, ""), service.HashUsageRequestPayload(body))
+		if errors.Is(err, service.ErrOpenAIResponsesFirstOutputBudgetExhausted) {
+			writeFirstOutputTimeout()
+			return
+		}
 		forwardDurationMs := time.Since(forwardStart).Milliseconds()
 		if responsesImageParsed != nil {
 			// Images were observed before releasing their admission above.
@@ -1061,6 +1121,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					if failoverErr.ShouldReportAccountScheduleFailure() {
 						reportScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, nil), false, nil, err)
 					}
+					if firstOutputBudgetExpired() && failoverErr.ShouldRetryNextAccount() {
+						writeFirstOutputTimeout()
+						return
+					}
 					if !failoverErr.ShouldRetryNextAccount() {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
@@ -1082,8 +1146,15 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 								zap.Int("retry_count", sameAccountRetryCount[account.ID]),
 								zap.Duration("retry_delay", retryDelay),
 							)
+							retryCtx := c.Request.Context()
+							if firstOutputRoutingCtx != nil {
+								retryCtx = firstOutputRoutingCtx
+							}
 							select {
-							case <-c.Request.Context().Done():
+							case <-retryCtx.Done():
+								if firstOutputBudgetExpired() {
+									writeFirstOutputTimeout()
+								}
 								return
 							case <-time.After(retryDelay):
 							}
@@ -2327,7 +2398,7 @@ func (h *OpenAIGatewayHandler) acquireResponsesAccountSlot(
 	streamStarted *bool,
 	reqLog *zap.Logger,
 ) (func(), openAISlotAcquireResult) {
-	return h.acquireOpenAIAccountSlot(c, groupID, sessionHash, selection, reqStream, streamStarted, reqLog, nil)
+	return h.acquireOpenAIAccountSlot(c.Request.Context(), c, groupID, sessionHash, selection, reqStream, streamStarted, reqLog, nil)
 }
 
 type openAISlotErrorWriter func(status int, errType, code, message string)
@@ -2336,6 +2407,7 @@ type openAISlotErrorWriter func(status int, errType, code, message string)
 // optional error writer lets non-Responses endpoints retain their wire format
 // while sharing the same WaitPlan, cancellation, and release semantics.
 func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
+	slotCtx context.Context,
 	c *gin.Context,
 	groupID *int64,
 	sessionHash string,
@@ -2357,7 +2429,7 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 	}
 	// 终检与准入后绑定使用选号结果携带的门：composite 等跨分组调度解析出的
 	// 门只存在于调度栈的局部 ctx，必须经选号结果重放到本函数的 ctx 上。
-	ctx := service.ContextWithSelectionProfitGate(c.Request.Context(), selection)
+	ctx := service.ContextWithSelectionProfitGate(slotCtx, selection)
 	finishAdmission := func(release func(), bind bool) (func(), openAISlotAcquireResult) {
 		accountID := selection.Account.ID
 		if selection.SmartRouterTextProbeProtected && h.gatewayService.IsSmartRouterTextProbePaused(accountID) {
@@ -2371,7 +2443,7 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 				reqLog.Warn("openai.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", accountID), zap.Error(err))
 			}
 		}
-		return wrapReleaseOnDone(ctx, release), openAISlotAcquireOK
+		return wrapReleaseOnDone(c.Request.Context(), release), openAISlotAcquireOK
 	}
 	account := selection.Account
 	if selection.Acquired {
@@ -2441,13 +2513,16 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 	}
 	defer releaseWait()
 
-	accountReleaseFunc, err := h.concurrencyHelper.AcquireAccountSlotWithWaitTimeout(
+	accountReleaseFunc, err := h.concurrencyHelper.waitForSlotWithPingTimeoutContext(
+		ctx,
 		c,
+		"account",
 		account.ID,
 		selection.WaitPlan.MaxConcurrency,
 		selection.WaitPlan.Timeout,
 		reqStream,
 		streamStarted,
+		true,
 	)
 	if err != nil {
 		reqLog.Warn("openai.account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))

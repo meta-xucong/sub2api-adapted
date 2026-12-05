@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -38,7 +39,14 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 		return nil, fmt.Errorf("parse responses request: %w", err)
 	}
 	if strings.TrimSpace(responsesReq.PreviousResponseID) != "" {
-		if err := s.prepareResponsesCompatContinuation(ctx, c, &responsesReq); err != nil {
+		budget := openAIResponsesFirstOutputBudgetFromContext(ctx)
+		continuationCtx, cancelContinuation := budget.preparationContext(ctx)
+		err := s.prepareResponsesCompatContinuation(continuationCtx, c, &responsesReq)
+		cancelContinuation()
+		if budget.expired() {
+			return nil, ErrOpenAIResponsesFirstOutputBudgetExhausted
+		}
+		if err != nil {
 			logger.L().Warn("openai responses Chat fallback continuation history unavailable", zap.Error(err))
 			writeResponsesCompatError(c, err)
 			return nil, err
@@ -142,7 +150,12 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 400 {
+		guarded, _ := resp.Body.(*openAIResponsesCCFirstOutputBody)
 		respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
+		if guarded != nil && guarded.guard.timedOut() {
+			budget := openAIResponsesFirstOutputBudgetFromContext(ctx)
+			return nil, s.openAIHTTPFirstOutputTimeoutError(ctx, c, account, startTime, originalModel, optionalStringValue(reasoningEffort), budget.timeout, "response_error_body", resp.Header)
+		}
 		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
 			return nil, foErr
 		}
@@ -223,6 +236,8 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	serviceTier *string,
 	startTime time.Time,
 ) (*OpenAIForwardResult, error) {
+	guarded, _ := resp.Body.(*openAIResponsesCCFirstOutputBody)
+	var pendingEvents []apicompat.ResponsesStreamEvent
 	requestID := resp.Header.Get("x-request-id")
 	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header)
 
@@ -281,10 +296,27 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 
 	scan := s.scanCCStream(c, resp, "openai responses chat fallback", requestID, startTime, func(chunk *apicompat.ChatCompletionsChunk) bool {
 		events := apicompat.ChatCompletionsChunkToResponsesEvents(chunk, state)
+		if guarded != nil {
+			if !slices.ContainsFunc(events, responsesCCEventHasModelOutput) {
+				pendingEvents = append(pendingEvents, events...)
+				return clientDisconnected
+			}
+			if guarded.guard.stopHeaderWait() {
+				return true
+			}
+			guarded = nil
+			writeEvents(pendingEvents)
+			pendingEvents = nil
+		}
 		s.cacheReasoningItemsFromEvents(events)
 		writeEvents(events)
 		return clientDisconnected
 	})
+	if guarded != nil && guarded.guard.timedOut() {
+		budget := openAIResponsesFirstOutputBudgetFromContext(guarded.ctx)
+		return nil, s.openAIHTTPFirstOutputTimeoutError(guarded.ctx, c, guarded.account, startTime, originalModel, optionalStringValue(reasoningEffort), budget.timeout, "semantic_output", resp.Header)
+	}
+	writeEvents(pendingEvents)
 
 	clientDisconnected = clientDisconnected || gatewayClientDisconnected(c)
 	if scan.Err != nil {
