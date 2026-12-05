@@ -222,6 +222,10 @@ gateway:
   # the native retry ceiling or compact candidate tiers.
   smart_router:
     enabled: false
+    # Once per 10 minutes, probe each OpenAI account with a popular GPT text model.
+    # A failed probe suspends only that account's GPT text routes until recovery.
+    text_probe_enabled: false
+    text_probe_timeout_seconds: 30
     top_k: 5
     same_source_group_attempts: 1
     cost_bias_max: 3.0

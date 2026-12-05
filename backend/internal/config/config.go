@@ -1017,6 +1017,8 @@ type ResponsesImageBridgeConfig struct {
 // candidate tiers.
 type GatewaySmartRouterConfig struct {
 	Enabled                 bool                                `mapstructure:"enabled"`
+	TextProbeEnabled        bool                                `mapstructure:"text_probe_enabled"`
+	TextProbeTimeoutSeconds int                                 `mapstructure:"text_probe_timeout_seconds"`
 	TopK                    int                                 `mapstructure:"top_k"`
 	SameSourceGroupAttempts int                                 `mapstructure:"same_source_group_attempts"`
 	CostBiasMax             float64                             `mapstructure:"cost_bias_max"`
@@ -2557,6 +2559,8 @@ func setDefaults() {
 	viper.SetDefault("gateway.max_account_switches", 10)
 	viper.SetDefault("gateway.max_account_switches_gemini", 3)
 	viper.SetDefault("gateway.smart_router.enabled", false)
+	viper.SetDefault("gateway.smart_router.text_probe_enabled", false)
+	viper.SetDefault("gateway.smart_router.text_probe_timeout_seconds", 30)
 	viper.SetDefault("gateway.upstream_model_refresh.enabled", true)
 	viper.SetDefault("gateway.upstream_model_refresh.hour", 4)
 	viper.SetDefault("gateway.upstream_model_refresh.minute", 0)
@@ -2951,6 +2955,9 @@ func (c *Config) Validate() error {
 	}
 	if calibration.AutoEnrollIntervalSeconds < 0 || calibration.TotalBudgetSeconds < 0 || calibration.ProbeTimeoutSeconds < 0 {
 		return fmt.Errorf("gateway.smart_router.calibration durations must be non-negative")
+	}
+	if c.Gateway.SmartRouter.TextProbeEnabled && c.Gateway.SmartRouter.TextProbeTimeoutSeconds <= 0 {
+		return fmt.Errorf("gateway.smart_router.text_probe_timeout_seconds must be positive when text probes are enabled")
 	}
 	smartRouterWeights := c.Gateway.SmartRouter.Scoring
 	for _, weight := range []float64{smartRouterWeights.Priority, smartRouterWeights.Cost, smartRouterWeights.Health, smartRouterWeights.Load, smartRouterWeights.Queue, smartRouterWeights.Latency, smartRouterWeights.Recovery} {

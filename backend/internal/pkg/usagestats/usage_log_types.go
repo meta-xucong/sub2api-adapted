@@ -285,6 +285,8 @@ type UsageLogFilters struct {
 	UpstreamModelMismatch *bool
 	StartTime             *time.Time
 	EndTime               *time.Time
+	// ExcludeImageUsage omits model-stat rows with generated images or image billing.
+	ExcludeImageUsage bool
 	// ExactTotal requests exact COUNT(*) for pagination. Default false for fast large-table paging.
 	ExactTotal bool
 }

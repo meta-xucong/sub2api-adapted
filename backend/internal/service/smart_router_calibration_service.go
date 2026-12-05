@@ -49,13 +49,15 @@ type SmartRouterCalibrationService struct {
 	ledger       SmartRouterHealthLedger
 	cfg          *config.Config
 
-	cron       *cron.Cron
-	startOnce  sync.Once
-	stopOnce   sync.Once
-	probeMu    sync.Mutex
-	enrollMu   sync.Mutex
-	enrollSeen map[int64]string
-	enrollStop context.CancelFunc
+	cron           *cron.Cron
+	startOnce      sync.Once
+	stopOnce       sync.Once
+	probeMu        sync.Mutex
+	enrollMu       sync.Mutex
+	enrollSeen     map[int64]string
+	enrollStop     context.CancelFunc
+	textProbeUsage smartRouterTextProbeUsage
+	textProbeStop  context.CancelFunc
 }
 
 func NewSmartRouterCalibrationService(
@@ -75,10 +77,14 @@ func NewSmartRouterCalibrationService(
 }
 
 func (s *SmartRouterCalibrationService) Start() {
-	if s == nil || s.cfg == nil || !s.cfg.Gateway.SmartRouter.Enabled || !s.cfg.Gateway.SmartRouter.Calibration.Enabled || s.ledger == nil || s.gateway == nil || s.accountRepo == nil {
+	if s == nil || s.cfg == nil || !s.cfg.Gateway.SmartRouter.Enabled || s.gateway == nil || s.accountRepo == nil {
 		return
 	}
 	s.startOnce.Do(func() {
+		s.startTextProbeLoop()
+		if !s.cfg.Gateway.SmartRouter.Calibration.Enabled || s.ledger == nil {
+			return
+		}
 		loc := smartRouterCalibrationLocation()
 		c := cron.New(cron.WithLocation(loc))
 		_, err := c.AddFunc(s.smartRouterCalibrationCronExpression(), func() {
@@ -102,6 +108,9 @@ func (s *SmartRouterCalibrationService) Stop() {
 		return
 	}
 	s.stopOnce.Do(func() {
+		if s.textProbeStop != nil {
+			s.textProbeStop()
+		}
 		if s.enrollStop != nil {
 			s.enrollStop()
 		}

@@ -23,6 +23,34 @@ type openAIWSRejectedFieldRetryError struct {
 	reason string
 }
 
+func (s *OpenAIGatewayService) openAIWSRequestTextProbePaused(account *Account, clientModel, upstreamModel string, payload []byte) bool {
+	return account != nil && account.IsOpenAI() &&
+		s.IsSmartRouterTextProbeRequestPaused(account.ID, upstreamModel, payload) &&
+		!isOpenAIImageGenerationModel(clientModel)
+}
+
+// IsSmartRouterOpenAIWSFirstRequestPaused admits the first frame using the
+// model that its selected WS ingress transport will send upstream.
+func (s *OpenAIGatewayService) IsSmartRouterOpenAIWSFirstRequestPaused(account *Account, clientModel, routedModel string, payload []byte) bool {
+	if account == nil || !account.IsOpenAI() || !s.IsSmartRouterTextProbePaused(account.ID) {
+		return false
+	}
+	wsConfig := s.cfg.Gateway.OpenAIWS
+	passthrough := wsConfig.ModeRouterV2Enabled &&
+		account.ResolveOpenAIResponsesWebSocketV2Mode(wsConfig.IngressModeDefault) == OpenAIWSIngressModePassthrough &&
+		(s.pluginManager == nil || !s.pluginManager.ShouldRouteOpenAIOAuth(account)) &&
+		!s.shouldBridgeOpenAIWSPassthroughFirstMessage(account, payload)
+	upstreamModel := routedModel
+	if !passthrough {
+		upstreamModel = normalizeOpenAIModelForUpstream(account, account.GetMappedModel(routedModel))
+	}
+	return s.openAIWSRequestTextProbePaused(account, clientModel, upstreamModel, payload)
+}
+
+func openAIWSRequestTextProbePausedError() error {
+	return NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "account text route is temporarily paused, please reconnect", nil)
+}
+
 func (e *openAIWSRejectedFieldRetryError) Error() string {
 	if e == nil || strings.TrimSpace(e.reason) == "" {
 		return "retry websocket turn after rejected field normalization"
@@ -587,6 +615,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if turn > 1 && hooks != nil && hooks.BeforeRequest != nil {
 				if err := hooks.BeforeRequest(turn, currentBridgePayload.rawForHash, currentBridgePayload.originalModel); err != nil {
 					return err
+				}
+			}
+			if turn > 1 && s.IsSmartRouterTextProbePaused(account.ID) {
+				upstreamModel := openAIWSPayloadStringFromRaw(currentBridgePayload.payloadRaw, "model")
+				if s.openAIWSRequestTextProbePaused(account, currentBridgePayload.originalModel, upstreamModel, currentBridgePayload.rawForHash) {
+					return openAIWSRequestTextProbePausedError()
 				}
 			}
 			if hooks != nil && hooks.BeforeTurn != nil {
@@ -1465,6 +1499,13 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		if turn > 1 && !skipBeforeTurn && hooks != nil && hooks.BeforeRequest != nil {
 			if err := hooks.BeforeRequest(turn, currentClientPayload, currentOriginalModel); err != nil {
 				return err
+			}
+		}
+		// A retry of an already-admitted turn uses its previous decision.
+		if turn > 1 && !skipBeforeTurn && s.IsSmartRouterTextProbePaused(account.ID) {
+			upstreamModel := openAIWSPayloadStringFromRaw(currentPayload, "model")
+			if s.openAIWSRequestTextProbePaused(account, currentOriginalModel, upstreamModel, currentClientPayload) {
+				return openAIWSRequestTextProbePausedError()
 			}
 		}
 		if !skipBeforeTurn && hooks != nil && hooks.BeforeTurn != nil {

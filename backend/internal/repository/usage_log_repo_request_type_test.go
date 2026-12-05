@@ -743,6 +743,33 @@ func TestUsageLogRepositoryGetModelStatsWithUsageFiltersAppliesRequestedModelFil
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestUsageLogRepositoryGetModelStatsWithUsageFiltersExcludesImages(t *testing.T) {
+	db, mock := newSQLMock(t)
+	repo := &usageLogRepository{sql: db}
+	start := time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC)
+	end := start.Add(24 * time.Hour)
+	const queryWindow = `WHERE created_at >= \$1 AND created_at < \$2`
+	const queryGroup = ` GROUP BY COALESCE\(NULLIF\(TRIM\(requested_model\), ''\), model\)`
+	columns := []string{
+		"model", "requests", "input_tokens", "output_tokens", "cache_creation_tokens",
+		"cache_read_tokens", "total_tokens", "cost", "actual_cost", "account_cost",
+	}
+	ctx := context.Background()
+
+	mock.ExpectQuery(queryWindow+` AND COALESCE\(image_count, 0\) <= 0 AND billing_mode IS DISTINCT FROM \$3`+queryGroup).
+		WithArgs(start, end, string(service.BillingModeImage)).
+		WillReturnRows(sqlmock.NewRows(columns))
+	_, err := repo.GetModelStatsWithUsageFiltersBySource(ctx, start, end, usagestats.UsageLogFilters{ExcludeImageUsage: true}, usagestats.ModelSourceRequested)
+	require.NoError(t, err)
+
+	mock.ExpectQuery(queryWindow+queryGroup).
+		WithArgs(start, end).
+		WillReturnRows(sqlmock.NewRows(columns))
+	_, err = repo.GetModelStatsWithUsageFiltersBySource(ctx, start, end, usagestats.UsageLogFilters{}, usagestats.ModelSourceRequested)
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestUsageLogRepositoryGetGroupStatsAccountCostColumn(t *testing.T) {
 	db, mock := newSQLMock(t)
 	repo := &usageLogRepository{sql: db}

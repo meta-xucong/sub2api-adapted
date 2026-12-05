@@ -2534,8 +2534,45 @@ func (s *OpenAIGatewayService) selectAccountWithScheduler(
 	useUpstreamTokenCost bool,
 	smartRouterCapability smartrouter.Capability,
 ) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+	textProbeEligible := s.smartRouterTextProbeEnabled() && isSmartRouterTextProbeEligibleSelection(ctx, platform, requiredCapability, requiredImageCapability, smartRouterCapability)
+	textProbeKnownModel := textProbeEligible && isSmartRouterGPTTextModel(requestedModel)
 	selectOnce := func(selectionCtx context.Context) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
-		return s.selectAccountWithSchedulerOnce(selectionCtx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost, smartRouterCapability)
+		selectionExcluded := excludedIDs
+		if textProbeKnownModel {
+			selectionExcluded = s.excludeSmartRouterTextProbeAccounts(excludedIDs)
+		}
+		var rejected int
+		for {
+			selection, decision, err := s.selectAccountWithSchedulerOnce(selectionCtx, groupID, previousResponseID, sessionHash, requestedModel, selectionExcluded, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost, smartRouterCapability)
+			if err != nil || selection == nil || selection.Account == nil || !textProbeEligible {
+				return selection, decision, err
+			}
+			account := selection.Account
+			selection.SmartRouterTextProbeProtected = textProbeKnownModel
+			if !textProbeKnownModel && requiredTransport != OpenAIUpstreamTransportResponsesWebsocketV2Ingress {
+				upstreamModel := resolveOpenAIAccountUpstreamModelForRequest(account, requestedModel, requireCompact)
+				selection.SmartRouterTextProbeProtected = isSmartRouterGPTTextModel(upstreamModel)
+			}
+			if !selection.SmartRouterTextProbeProtected || !s.IsSmartRouterTextProbePaused(account.ID) {
+				return selection, decision, nil
+			}
+			if selection.ReleaseFunc != nil {
+				selection.ReleaseFunc()
+			}
+			if _, alreadyExcluded := selectionExcluded[account.ID]; alreadyExcluded {
+				return nil, decision, ErrNoAvailableAccounts
+			}
+			if rejected == 0 {
+				selectionExcluded = cloneExcludedAccountIDs(selectionExcluded)
+				if selectionExcluded == nil {
+					selectionExcluded = make(map[int64]struct{})
+				}
+			}
+			// Account-specific aliases are classified only after mapping. Each
+			// retry removes a distinct paused account from this selection.
+			selectionExcluded[account.ID] = struct{}{}
+			rejected++
+		}
 	}
 	selectWithModelRoutingFallback := func(selectionCtx context.Context) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
 		routingAccountIDs := CompositeOpenAIRoutingAccountIDsFromContext(selectionCtx)

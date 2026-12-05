@@ -497,6 +497,9 @@ type OpenAIGatewayService struct {
 	openaiScheduler                OpenAIAccountScheduler
 	smartRouterHealthTracker       *smartrouter.HealthTracker
 	smartRouterHealthLedger        SmartRouterHealthLedger
+
+	smartRouterTextProbeBlocks sync.Map // account ID to failed smartRouterTextProbeTarget
+
 	openaiWSPassthroughDialer      openAIWSClientDialer
 	openaiWSSessionPreemptions     openAIWSSessionPreemptRegistry
 	openaiAccountStats             *openAIAccountRuntimeStats

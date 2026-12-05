@@ -582,6 +582,8 @@ type AccountSelectionResult struct {
 	Acquired    bool
 	ReleaseFunc func()
 	WaitPlan    *AccountWaitPlan // nil means no wait allowed
+
+	SmartRouterTextProbeProtected bool
 	// SmartRouterImageLastResort authorizes only this selected image account
 	// to attempt a fenced cooling probe after ordinary selection exhausted.
 	SmartRouterImageLastResort bool

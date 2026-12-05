@@ -146,11 +146,13 @@ func ProvideOpenAIGatewayService(
 
 func ProvideSmartRouterCalibrationService(
 	accountRepo AccountRepository,
+	usageRepo UsageLogRepository,
 	openAIGatewayService *OpenAIGatewayService,
 	ledger SmartRouterHealthLedger,
 	cfg *config.Config,
 ) *SmartRouterCalibrationService {
 	svc := NewSmartRouterCalibrationService(accountRepo, openAIGatewayService, ledger, cfg)
+	svc.textProbeUsage, _ = usageRepo.(smartRouterTextProbeUsage)
 	if openAIGatewayService != nil {
 		openAIGatewayService.smartRouterHealth()
 	}
