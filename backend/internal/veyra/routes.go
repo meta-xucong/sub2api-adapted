@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -24,6 +25,7 @@ type RoutesConfig struct {
 	VideoBaseURL          string
 	InternalToken         string
 	NodeRewardCreditToken string
+	Provider404tokenToken string
 	LoginTicketTTLSeconds int
 }
 
@@ -104,6 +106,7 @@ func RoutesConfigFromConfig(cfg *config.Config) RoutesConfig {
 		VideoBaseURL:          cfg.Veyra.VideoBaseURL,
 		InternalToken:         cfg.Veyra.InternalToken,
 		NodeRewardCreditToken: cfg.Veyra.NodeRewardCreditToken,
+		Provider404tokenToken: os.Getenv("VEYRA_404TOKEN_REWARD_TOKEN"),
 		LoginTicketTTLSeconds: cfg.Veyra.LoginTicketTTLSeconds,
 	}
 }
@@ -131,6 +134,7 @@ func RegisterRoutes(base *gin.RouterGroup, jwtAuth servermiddleware.JWTAuthMiddl
 	internal.GET("/users/:user_id/usage/:request_id", videoUsageHandler(usageReader))
 	internal.POST("/billing/debit", debitHandler(users, ledger))
 	registerNodeRewardRoutes(internal, users, cfg)
+	registerProvider404tokenRewards(group, cfg, users)
 }
 
 func portalConfigHandler(cfg RoutesConfig) gin.HandlerFunc {
