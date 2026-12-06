@@ -17,6 +17,7 @@ import (
 type AnthropicRequest struct {
 	Model       string             `json:"model"`
 	MaxTokens   int                `json:"max_tokens"`
+	Compaction  json.RawMessage    `json:"compaction,omitempty"`
 	System      json.RawMessage    `json:"system,omitempty"` // string or []AnthropicContentBlock
 	Messages    []AnthropicMessage `json:"messages"`
 	Tools       []AnthropicTool    `json:"tools,omitempty"`
