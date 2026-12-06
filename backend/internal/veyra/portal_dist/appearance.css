@@ -1,0 +1,127 @@
+/* Shared by the Aiself portal and its login surface. */
+.veyra-appearance {
+  color-scheme: light;
+  --veyra-font: "PingFang SC", "PingFang HK", "Noto Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --veyra-canvas: #e9f0f9;
+  --veyra-sky: radial-gradient(ellipse 74% 70vh at 50% 38vh, #fff, #f8fbff 35%, transparent);
+  --veyra-orbit: #698cbd22;
+  --veyra-planet: #698cbd66;
+  --veyra-ink: #1d2938;
+  --veyra-muted: #4c5e75;
+  --veyra-edge: #788da94d;
+  --veyra-rim: #ffffffd9;
+  --veyra-glass: #ffffffad;
+  --veyra-field: #ffffffeb;
+  --veyra-solid: #f9fbfe;
+  --veyra-inset: #e4edf9;
+  --veyra-accent: #285a9e;
+  --veyra-accent-hover: #204b84;
+  --veyra-on-accent: #fff;
+  --veyra-focus: #2868b7;
+  --veyra-shadow: 0 12px 32px #233a5c18;
+
+  color: var(--veyra-ink);
+  font-family: var(--veyra-font);
+}
+
+.dark .veyra-appearance {
+  color-scheme: dark;
+  --veyra-canvas: #0b0e13;
+  --veyra-sky: radial-gradient(ellipse 65% 57vh at 74% 25vh, #192942, transparent),
+    radial-gradient(ellipse 52% 57vh at 10% 67vh, #1c192b, transparent);
+  --veyra-orbit: #a7bef31e;
+  --veyra-planet: #cebef453;
+  --veyra-ink: #f0f3f7;
+  --veyra-muted: #b0bece;
+  --veyra-edge: #bdcee240;
+  --veyra-rim: #d8e6fc24;
+  --veyra-glass: #19212dd6;
+  --veyra-field: #111923;
+  --veyra-solid: #1a222e;
+  --veyra-inset: #222e41;
+  --veyra-accent: #d8b967;
+  --veyra-accent-hover: #edd088;
+  --veyra-on-accent: #21190b;
+  --veyra-focus: #f0cd7a;
+  --veyra-shadow: 0 12px 32px #00000045;
+}
+
+.veyra-sky {
+  min-height: 100vh;
+  min-height: 100svh;
+  isolation: isolate;
+  background: var(--veyra-sky), var(--veyra-canvas);
+}
+
+.veyra-sky::before {
+  --orbit-x: max(15rem, 55vw);
+  --orbit-y: max(16rem, 55vh);
+  --orbit-ring: transparent calc(100% - 1px), var(--veyra-orbit) calc(100% - .75px) calc(100% - .25px), transparent 100%;
+
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(circle 3px at calc(50% + var(--orbit-x) * .8) calc(50% + var(--orbit-y) * .6), var(--veyra-planet) 72%, transparent),
+    radial-gradient(circle 2.5px at calc(50% - var(--orbit-x) * .375) calc(50% - var(--orbit-y) * .65), var(--veyra-planet) 70%, transparent),
+    radial-gradient(circle 1.75px at calc(50% + var(--orbit-x) * .3) calc(50% - var(--orbit-y) * .4), var(--veyra-planet) 65%, transparent),
+    radial-gradient(ellipse var(--orbit-x) var(--orbit-y), var(--orbit-ring)),
+    radial-gradient(ellipse calc(var(--orbit-x) * .75) calc(var(--orbit-y) * .75), var(--orbit-ring)),
+    radial-gradient(ellipse calc(var(--orbit-x) * .5) calc(var(--orbit-y) * .5), var(--orbit-ring));
+}
+
+.veyra-glass {
+  border: 1px solid var(--veyra-rim);
+  background: var(--veyra-glass);
+  box-shadow: var(--veyra-shadow);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+}
+
+.veyra-control {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 40px;
+  padding: 0 14px;
+  border: 1px solid var(--veyra-edge);
+  border-radius: 999px;
+  background: var(--veyra-glass);
+  color: var(--veyra-ink);
+  font: inherit;
+  font-size: .875rem;
+  line-height: 1.25;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.veyra-control:hover {
+  background: var(--veyra-field);
+}
+
+.veyra-appearance :is(a, button, input):focus-visible {
+  outline: 2px solid var(--veyra-focus);
+  outline-offset: 3px;
+}
+
+.veyra-appearance .veyra-primary {
+  border-color: transparent;
+  background: var(--veyra-accent);
+  color: var(--veyra-on-accent);
+}
+
+.veyra-appearance .veyra-primary:hover:not(:disabled) {
+  background: var(--veyra-accent-hover);
+}
+
+@media (max-width: 760px) {
+  .veyra-control { min-height: 44px; }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .veyra-appearance { --veyra-glass: var(--veyra-solid); }
+  .veyra-glass { -webkit-backdrop-filter: none; backdrop-filter: none; }
+}

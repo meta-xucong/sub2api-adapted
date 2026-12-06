@@ -12,7 +12,7 @@ The PR-only `.github/workflows/veyra-browser.yml` checks out the exact PR head,
 uses only `contents: read`, disables persisted checkout credentials, builds the
 frontend from its frozen pnpm lockfile, and uploads receipts/screenshots for seven
 days. It has no push, release, deployment, or manual-dispatch trigger. It uses
-Ubuntu 24.04 x86_64, the Go version from `backend/go.mod`, Node 20, pnpm 9, and
+Ubuntu 24.04 x86_64, the Go version from `backend/go.mod`, Node 22, pnpm 9, and
 Python 3.12. GitHub Actions are pinned to immutable commit SHAs.
 
 On an authorized machine with those tools installed, prepare dependencies using
