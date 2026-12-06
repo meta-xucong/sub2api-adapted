@@ -20,7 +20,7 @@ func (r *userRepository) CreditProvider404tokenRewards(ctx context.Context, user
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	var status string
 	err = tx.QueryRowContext(ctx, "SELECT status FROM users WHERE id=$1 AND deleted_at IS NULL FOR UPDATE", userID).Scan(&status)
@@ -86,7 +86,7 @@ func (r *userRepository) Provider404tokenRewardHistory(ctx context.Context, user
 	if err != nil {
 		return service.Provider404tokenHistory{}, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	value := service.Provider404tokenHistory{History: []service.Provider404tokenHistoryItem{}}
 	var lastID int64
 	for rows.Next() {
