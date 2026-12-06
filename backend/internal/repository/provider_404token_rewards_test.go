@@ -12,7 +12,7 @@ import (
 func Test404tokenRewardCreditsOnceAndReplays(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	repo := newUserRepositoryWithSQL(nil, db)
 	owner := int64(42)
 	receipt := "receipt_102030405060708090a0b0c0d0e0ffff"
@@ -48,7 +48,7 @@ func Test404tokenRewardCreditsOnceAndReplays(t *testing.T) {
 func Test404tokenRewardRejectsReceiptCreditedToAnotherUser(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	repo := newUserRepositoryWithSQL(nil, db)
 	owner, other := int64(42), int64(43)
 	receipt := "receipt_102030405060708090a0b0c0d0e0ffff"
