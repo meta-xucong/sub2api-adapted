@@ -12,4 +12,7 @@ Get-ChildItem -Path $scriptDir -Force |
   Where-Object { $excluded -notcontains $_.Name } |
   Copy-Item -Destination $target -Recurse -Force
 
+$appearance = Join-Path $repoRoot 'frontend\src\veyra-appearance.css'
+Copy-Item -LiteralPath $appearance -Destination (Join-Path $target 'appearance.css') -Force
+
 Write-Host "Veyra portal assets synced to $target"

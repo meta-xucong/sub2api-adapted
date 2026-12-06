@@ -163,6 +163,13 @@ def main():
             ready(page, record)
             assert urlsplit(page.url).path == "/", page.url
             assert page.locator(".page-shell").count() == 1
+            assert page.locator("body").evaluate("(node) => getComputedStyle(node, '::before').position") == "fixed"
+            page.locator("#appearanceToggle").click()
+            page.locator("html.dark").wait_for()
+            ready(page, record)
+            page.locator("html.dark").wait_for()
+            page.locator("#appearanceToggle").click()
+            page.locator("html:not(.dark)").wait_for()
             assert not record["csp_violations"], record["csp_violations"]
         run_case("desktop-root-default-csp", desktop_root)
 

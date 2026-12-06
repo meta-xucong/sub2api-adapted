@@ -22,6 +22,7 @@ func TestPortalSourceMatchesEmbeddedFiles(t *testing.T) {
 	sourceRoot := filepath.Join("..", "..", "..", "extensions", "veyra", "portal")
 	files := []string{
 		"app.js",
+		"appearance.js",
 		"mobile-redirect.js",
 		"index.html",
 		"mobile.html",
@@ -37,6 +38,12 @@ func TestPortalSourceMatchesEmbeddedFiles(t *testing.T) {
 		require.NoError(t, err, name)
 		require.Equal(t, source, embedded, name)
 	}
+
+	sharedTheme, err := os.ReadFile(filepath.Join("..", "..", "..", "frontend", "src", "veyra-appearance.css"))
+	require.NoError(t, err)
+	embeddedTheme, err := fs.ReadFile(subFS, "appearance.css")
+	require.NoError(t, err)
+	require.Equal(t, sharedTheme, embeddedTheme)
 }
 
 func TestPortalCSPAllowsOnlyExactPortalPages(t *testing.T) {
@@ -103,6 +110,7 @@ func TestPortalIndexUsesSameOriginScriptsAndRootBrand(t *testing.T) {
 	require.NoError(t, err)
 	html := string(content)
 	require.Contains(t, html, `<script src="/_veyra/mobile-redirect.js"></script>`)
+	require.Contains(t, html, `<script src="/_veyra/appearance.js"></script>`)
 	require.NotContains(t, html, "<script>")
 	require.Contains(t, html, `class="brand-lockup" href="/"`)
 	require.NotContains(t, html, `href="./index.html"`)
@@ -209,12 +217,12 @@ func TestPortalMiddlewareServesAssetsWhenEnabled(t *testing.T) {
 	router.Use(PortalMiddleware(PortalConfig{Enabled: true, PortalEnabled: true}))
 
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/_veyra/styles.css", nil)
+	req := httptest.NewRequest(http.MethodGet, "/_veyra/appearance.css", nil)
 	router.ServeHTTP(rec, req)
 
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Contains(t, rec.Header().Get("Content-Type"), "text/css")
-	require.Contains(t, rec.Body.String(), "--paper")
+	require.Contains(t, rec.Body.String(), ".veyra-sky::before")
 }
 
 func TestPortalMiddlewareDoesNotCaptureAPIRoutes(t *testing.T) {
