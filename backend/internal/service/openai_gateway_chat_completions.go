@@ -39,9 +39,9 @@ var cursorResponsesUnsupportedFields = []string{
 // 正确的，但 sub2api 接入 DeepSeek/Kimi/GLM 等第三方 OpenAI 兼容上游后假设破裂：
 // 这些上游普遍只支持 /v1/chat/completions，无 /v1/responses 端点。
 //
-// 当前路由策略：普通 OpenAI API-key 账号遵循明确入站端点；仅 force_responses
-// 会让普通 Chat 入站使用现有 adapter。具名 Cursor Responses-shaped body、CN
-// api_protocol、OpenCodeGo model rules、OAuth 与 provider-specific routes 保留适配。
+// 当前路由策略：普通 OpenAI API-key 账号默认保留入站协议。force_responses 和
+// 需要 Responses 的 GPT-6 Sol/Luna 推理工具请求可走现有 adapter，具体见
+// shouldRouteChatCompletionsViaResponses。Cursor、CN、OpenCodeGo、OAuth 等适配独立处理。
 func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	ctx context.Context,
 	c *gin.Context,
@@ -100,7 +100,8 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	// the Chat URL. Keep this existing raw-body adapter isolated; it is not the
 	// default Chat→Responses route for ordinary Chat Completions requests.
 	isResponsesShape := !gjson.GetBytes(body, "messages").Exists() && gjson.GetBytes(body, "input").Exists()
-	if isResponsesShape || shouldRouteChatCompletionsViaResponses(account) {
+	useResponses := isResponsesShape || shouldRouteChatCompletionsViaResponses(account, body, defaultMappedModel)
+	if useResponses {
 		SetActualOpenAIUpstreamEndpoint(c, openAIResponsesUpstreamEndpoint)
 	} else {
 		SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
@@ -172,9 +173,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		return s.forwardChatCompletionsViaNativeAnthropic(ctx, c, account, body, defaultMappedModel)
 	}
 
-	// 固定 Chat 的 CN 账号与普通 OpenAI API key 自动模式使用原生 CC；
-	// Responses adapter 仅由显式路由配置触发。
-	if !isResponsesShape && !shouldRouteChatCompletionsViaResponses(account) {
+	if !useResponses {
 		return s.forwardAsRawChatCompletions(ctx, c, account, body, defaultMappedModel)
 	}
 	SetActualOpenAIUpstreamEndpoint(c, openAIResponsesUpstreamEndpoint)

@@ -1309,6 +1309,63 @@ func TestGPT6MappedCompatibilityBridgesKeepReasoningAndTools(t *testing.T) {
 	}
 }
 
+func TestGPT6AutoChatBridgesReasoningToolsOnResponsesCapableAccount(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		model      string
+		chatFields string
+		wantEffort string
+	}{
+		{
+			name:       "sol with reasoning effort and tools",
+			model:      "gpt-6-sol",
+			chatFields: `"reasoning_effort":"high","tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]`,
+			wantEffort: "high",
+		},
+		{
+			name:       "luna with default reasoning and legacy functions",
+			model:      "gpt-6-luna",
+			chatFields: `"functions":[{"name":"lookup","parameters":{"type":"object"}}]`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"model":"public","messages":[{"role":"user","content":"hello"}],` + tc.chatFields + `}`)
+			upstreamBody := `data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup","arguments":"{}"}]}}` + "\n\n"
+			upstream := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(upstreamBody)),
+			}}
+			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+			account := &Account{
+				ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1,
+				Credentials: map[string]any{
+					"api_key":       "fixture-key",
+					"base_url":      "https://upstream.example",
+					"model_mapping": map[string]any{"public": tc.model},
+				},
+				Extra: map[string]any{openai_compat.ExtraKeyResponsesSupported: true},
+			}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+
+			_, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, "", "")
+			require.NoError(t, err)
+			require.Len(t, upstream.requests, 1)
+			require.Equal(t, "/v1/responses", upstream.lastReq.URL.Path)
+			require.Equal(t, upstream.lastReq.URL.Path, GetActualOpenAIUpstreamEndpoint(c))
+			require.Equal(t, tc.model, gjson.GetBytes(upstream.lastBody, "model").String())
+			require.Equal(t, "lookup", gjson.GetBytes(upstream.lastBody, "tools.0.name").String())
+			require.Equal(t, tc.wantEffort, gjson.GetBytes(upstream.lastBody, "reasoning.effort").String())
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, "public", gjson.GetBytes(rec.Body.Bytes(), "model").String())
+			require.Equal(t, "tool_calls", gjson.GetBytes(rec.Body.Bytes(), "choices.0.finish_reason").String())
+			require.Equal(t, "lookup", gjson.GetBytes(rec.Body.Bytes(), "choices.0.message.tool_calls.0.function.name").String())
+		})
+	}
+}
+
 func TestGPT61SolRejectsDisabledReasoningBeforeForwarding(t *testing.T) {
 	for _, body := range []string{
 		`{"model":"public","reasoning_effort":"none"}`,
