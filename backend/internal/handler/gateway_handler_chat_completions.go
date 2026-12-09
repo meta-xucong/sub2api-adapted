@@ -362,6 +362,9 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 				submitForwardUsage(result)
 				return
 			}
+			if h.respondToAnthropicRequestBlock(c, err, streamStarted, false) {
+				return
+			}
 			var failoverErr *service.UpstreamFailoverError
 			if errors.As(err, &failoverErr) {
 				if c.Writer.Size() != writerSizeBeforeForward {

@@ -999,6 +999,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 
 			if err != nil {
+				if h.respondToAnthropicRequestBlock(c, err, streamStarted, true) {
+					return
+				}
 				// Beta policy block: return 400 immediately, no failover
 				var betaBlockedErr *service.BetaBlockedError
 				if errors.As(err, &betaBlockedErr) {
@@ -1978,6 +1981,26 @@ func (h *GatewayHandler) mapUpstreamError(statusCode int) (int, string, string) 
 	default:
 		return http.StatusBadGateway, "upstream_error", "Upstream request failed"
 	}
+}
+
+func (h *GatewayHandler) respondToAnthropicRequestBlock(c *gin.Context, err error, streamStarted, messagesEnvelope bool) bool {
+	var blocked *service.AnthropicRequestBlockedError
+	if !errors.As(err, &blocked) {
+		return false
+	}
+	if failoverClientGone(c) {
+		return true
+	}
+	service.MarkResponseCommitted(c)
+	const errType = "invalid_request_error"
+	const code = service.AnthropicRequestBlockedCode
+	streamStarted = streamStarted || c.Writer.Written()
+	if streamStarted || messagesEnvelope {
+		h.handleStreamingAwareErrorWithCode(c, http.StatusForbidden, errType, code, blocked.Message, streamStarted)
+	} else {
+		c.JSON(http.StatusForbidden, gin.H{"error": gin.H{"type": errType, "code": code, "message": blocked.Message}})
+	}
+	return true
 }
 
 // handleStreamingAwareError handles errors that may occur after streaming has started

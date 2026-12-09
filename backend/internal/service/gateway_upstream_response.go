@@ -336,6 +336,58 @@ func extractUpstreamErrorCode(body []byte) string {
 	return ""
 }
 
+const AnthropicRequestBlockedCode = "request_blocked"
+const anthropicRequestBlockedType = "invalid_request_error"
+
+type AnthropicRequestBlockedError struct {
+	Message string
+}
+
+func (*AnthropicRequestBlockedError) Error() string { return "upstream Anthropic request blocked" }
+
+func isAnthropicRequestBlocked(account *Account, status int, body []byte) bool {
+	return status == http.StatusForbidden && account.Platform == PlatformAnthropic && gjson.ValidBytes(body) &&
+		gjson.GetBytes(body, "error.code").String() == AnthropicRequestBlockedCode &&
+		gjson.GetBytes(body, "error.type").String() == anthropicRequestBlockedType
+}
+
+// handleAnthropicMessagesRequestBlock checks before status-based retry or failover.
+// Reinstall the bounded error body so other 403s still follow their normal path.
+func (s *GatewayService) handleAnthropicMessagesRequestBlock(c *gin.Context, account *Account, resp *http.Response) error {
+	if resp.StatusCode != http.StatusForbidden || account.Platform != PlatformAnthropic || resp.Body == nil {
+		return nil
+	}
+	body, readErr := s.readUpstreamErrorBody(resp)
+	_ = resp.Body.Close()
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	if readErr != nil || !isAnthropicRequestBlocked(account, resp.StatusCode, body) {
+		return nil
+	}
+	return recordAnthropicRequestBlock(c, account, resp, body)
+}
+
+func recordAnthropicRequestBlock(c *gin.Context, account *Account, resp *http.Response, body []byte) error {
+	message := sanitizeUpstreamErrorMessage(extractUpstreamErrorMessage(body))
+	if message == "" {
+		message = "The upstream rejected this request. Revise it and try again."
+	}
+	setOpsUpstreamError(c, resp.StatusCode, message, "")
+	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+		ProxyID:            opsUpstreamProxyID(account),
+		ProxyName:          opsUpstreamProxyName(account),
+		Platform:           account.Platform,
+		AccountID:          account.ID,
+		AccountName:        account.Name,
+		UpstreamStatusCode: resp.StatusCode,
+		UpstreamRequestID:  resp.Header.Get("x-request-id"),
+		Kind:               "http_error",
+		Scope:              string(GatewayFailureScopeRequest),
+		Reason:             AnthropicRequestBlockedCode,
+		Message:            message,
+	})
+	return &AnthropicRequestBlockedError{Message: message}
+}
+
 func isCountTokensUnsupported404(statusCode int, body []byte) bool {
 	if statusCode != http.StatusNotFound {
 		return false

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -30,6 +31,35 @@ func newGinContextForEndpoint(t *testing.T, endpoint string) (*gin.Context, *htt
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest(http.MethodPost, endpoint, nil)
 	return c, w
+}
+
+func TestGatewayAnthropicRequestBlockUsesEndpointErrorFormat(t *testing.T) {
+	h := &GatewayHandler{}
+	err := &service.AnthropicRequestBlockedError{Message: "The upstream rejected this request"}
+	for _, endpoint := range []string{"/v1/messages", "/v1/chat/completions", "/v1/responses"} {
+		t.Run(endpoint, func(t *testing.T) {
+			c, w := newGinContextForEndpoint(t, endpoint)
+			messages := endpoint == "/v1/messages"
+			require.True(t, h.respondToAnthropicRequestBlock(c, err, false, messages))
+			require.Equal(t, http.StatusForbidden, w.Code)
+			require.Equal(t, "request_blocked", gjson.Get(w.Body.String(), "error.code").String())
+			require.Equal(t, messages, gjson.Get(w.Body.String(), "type").String() == "error")
+
+			c, w = newGinContextForEndpoint(t, endpoint)
+			c.Header("Content-Type", "text/event-stream")
+			_, _ = c.Writer.WriteString(": ping\n\n")
+			c.Writer.Flush()
+			require.True(t, h.respondToAnthropicRequestBlock(c, err, true, messages))
+			body := strings.TrimPrefix(w.Body.String(), ": ping\n\n")
+			if endpoint == "/v1/responses" {
+				_, payload := parseResponsesFailedSSE(t, body)
+				require.Equal(t, "request_blocked", payload["code"])
+			} else {
+				payload := strings.TrimSpace(strings.TrimPrefix(body, "data: "))
+				require.Equal(t, "request_blocked", gjson.Get(payload, "error.code").String())
+			}
+		})
+	}
 }
 
 // parseResponsesFailedSSE 抽出 SSE 中 data 行的 JSON，返回 (response 对象, error 对象)。
