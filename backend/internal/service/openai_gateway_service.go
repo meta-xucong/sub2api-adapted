@@ -499,6 +499,8 @@ type OpenAIGatewayService struct {
 	smartRouterHealthLedger        SmartRouterHealthLedger
 
 	smartRouterTextProbeBlocks sync.Map // account ID to failed smartRouterTextProbeTarget
+	smartRouterTextStreamMu    sync.Mutex
+	smartRouterTextStreamFirst map[int64]time.Time // first distinct failure for each account
 
 	openaiWSPassthroughDialer      openAIWSClientDialer
 	openaiWSSessionPreemptions     openAIWSSessionPreemptRegistry

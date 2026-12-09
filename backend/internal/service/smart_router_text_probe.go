@@ -28,17 +28,26 @@ const (
 	smartRouterTextProbeConfirmationAfter = 20 * time.Second
 	smartRouterTextProbeShortLimit        = 30 * time.Second
 	smartRouterTextProbeHighTimeout       = 60 * time.Second
+	smartRouterTextStreamFailureWindow    = 5 * time.Minute
+	smartRouterTextStreamFailureThreshold = 2
 )
+
+// SmartRouterTextStreamRequest belongs to a single gateway request and is
+// reused by its forwarding attempts. Only confirmed failures allocate state.
+type SmartRouterTextStreamRequest struct {
+	failedAccounts map[int64]struct{}
+}
 
 type smartRouterTextProbeUsage interface {
 	GetModelStatsWithUsageFiltersBySource(context.Context, time.Time, time.Time, usagestats.UsageLogFilters, string) ([]usagestats.ModelStat, error)
 }
 
 type smartRouterTextProbeTarget struct {
-	model         string
-	upstreamModel string
-	endpoint      string
-	highReasoning bool
+	model           string
+	upstreamModel   string
+	endpoint        string
+	highReasoning   bool
+	streamFailureAt time.Time
 }
 
 func (target smartRouterTextProbeTarget) timeout(short int) time.Duration {
@@ -148,6 +157,7 @@ func (s *SmartRouterCalibrationService) startTextProbeLoop() {
 func (s *SmartRouterCalibrationService) runTextProbeRound(ctx context.Context, ranking []string) []string {
 	statsCtx, cancelStats := context.WithTimeout(ctx, 15*time.Second)
 	now := time.Now().UTC()
+	s.gateway.expireSmartRouterTextStreamFailures(now)
 	rankingRefreshed := false
 	stats, err := s.textProbeUsage.GetModelStatsWithUsageFiltersBySource(statsCtx, now.Add(-24*time.Hour), now, usagestats.UsageLogFilters{ExcludeImageUsage: true}, usagestats.ModelSourceRequested)
 	cancelStats()
@@ -184,12 +194,23 @@ func (s *SmartRouterCalibrationService) runTextProbeRound(ctx context.Context, r
 		}
 		previous, _ := s.gateway.smartRouterTextProbeBlocks.Load(account.ID)
 		quarantined, _ := previous.(smartRouterTextProbeTarget)
+		if quarantined.streamFailureAt.After(now) {
+			continue
+		}
 		model := chooseSmartRouterTextProbeModel(account, ranking, quarantined.model)
 		if model == "" {
 			continue
 		}
 		target := resolveSmartRouterTextProbeTarget(account, model)
 		target.highReasoning = quarantined.highReasoning
+		target.streamFailureAt = quarantined.streamFailureAt
+		if !target.streamFailureAt.IsZero() && target.model == quarantined.model && target.upstreamModel == quarantined.upstreamModel &&
+			quarantined.endpoint == "/v1/chat/completions" && account.Type == AccountTypeAPIKey &&
+			openai_compat.NormalizeResponsesSupportMode(account.GetExtraString(openai_compat.ExtraKeyResponsesMode)) != openai_compat.ResponsesSupportModeForceResponses {
+			// An auto-mode account may accept both protocols. Recheck its actual
+			// failed Chat route while respecting an explicit protocol change.
+			target.endpoint = "/v1/chat/completions"
+		}
 		probes.Go(func() error {
 			s.gateway.runTextProbeForAccount(ctx, now, account, target, quarantined.model != "", s.gateway.probeSmartRouterTextFirstOutput)
 			return nil
@@ -221,7 +242,7 @@ func (s *OpenAIGatewayService) runTextProbeForAccount(
 			return
 		}
 	}
-	action := s.applySmartRouterTextProbe(account.ID, target, observation.outcome)
+	action := s.applySmartRouterTextProbe(account.ID, target, observation.outcome, roundAt)
 	s.logTextProbeResult(ctx, roundAt, account.ID, target, observation, time.Since(started), action, rechecking)
 }
 
@@ -246,7 +267,7 @@ func (s *OpenAIGatewayService) logTextProbeResult(ctx context.Context, roundAt t
 	slog.Log(ctx, level, "smart_router_text_probe_result", "round_at", roundAt, "account_id", accountID, "model", target.model, "upstream_model", target.upstreamModel,
 		"probe_endpoint", target.endpoint, "reasoning_effort", effort, "timeout_seconds", int(target.timeout(s.cfg.Gateway.SmartRouter.TextProbeTimeoutSeconds).Seconds()),
 		"status_code", observation.statusCode, "probe_elapsed_ms", elapsed.Milliseconds(), "first_output_ms", outputMillis, "outcome", observation.outcome,
-		"action", action, "rechecking", rechecking, "paused", s.IsSmartRouterTextProbePaused(accountID))
+		"action", action, "rechecking", rechecking, "requires_stream_completion", !target.streamFailureAt.IsZero(), "paused", s.IsSmartRouterTextProbePaused(accountID))
 }
 
 type smartRouterTextProbeOutcome string
@@ -258,22 +279,127 @@ const (
 	textProbeInconclusive smartRouterTextProbeOutcome = "inconclusive"
 )
 
-func (s *OpenAIGatewayService) applySmartRouterTextProbe(accountID int64, target smartRouterTextProbeTarget, outcome smartRouterTextProbeOutcome) string {
+func (s *OpenAIGatewayService) applySmartRouterTextProbe(accountID int64, target smartRouterTextProbeTarget, outcome smartRouterTextProbeOutcome, roundAt time.Time) string {
+	s.smartRouterTextStreamMu.Lock()
+	defer s.smartRouterTextStreamMu.Unlock()
+
+	prior, wasPaused := s.smartRouterTextProbeBlocks.Load(accountID)
+	previous, _ := prior.(smartRouterTextProbeTarget)
+	// A probe may only change the pause it was started to check. A later
+	// production failure requires a complete-stream result from the next round.
+	if previous.streamFailureAt.After(roundAt) || previous.streamFailureAt != target.streamFailureAt {
+		return "none"
+	}
 	switch outcome {
 	case textProbeHealthy:
-		if prior, wasPaused := s.smartRouterTextProbeBlocks.LoadAndDelete(accountID); wasPaused {
-			if prior != target {
+		if wasPaused {
+			s.smartRouterTextProbeBlocks.Delete(accountID)
+			if previous != target {
 				return "requalified_after_route_change"
 			}
 			return "recovered"
 		}
 	case textProbeSlow, textProbeUnavailable:
-		_, wasPaused := s.smartRouterTextProbeBlocks.Swap(accountID, target)
+		s.smartRouterTextProbeBlocks.Store(accountID, target)
 		if !wasPaused {
 			return "paused"
 		}
 	}
 	return "none"
+}
+
+// ObserveSmartRouterTextStreamFailure keeps transport-driven quarantine in the
+// same text-only state consumed by the periodic probe and scheduler.
+func (s *OpenAIGatewayService) ObserveSmartRouterTextStreamFailure(ctx context.Context, request *SmartRouterTextStreamRequest, account *Account, requestedModel, endpoint string, body []byte, result *OpenAIForwardResult, err error) {
+	if !s.smartRouterTextProbeEnabled() || account == nil || ctx.Err() != nil || OpenAIImageGenerationIntentFromContext(ctx) ||
+		(endpoint != "/v1/chat/completions" && endpoint != "/v1/responses") ||
+		(result != nil && (result.ClientDisconnect || result.OpenAIWSMode || result.ImageRequest || result.ImageCount > 0)) {
+		return
+	}
+	code := smartRouterTextStreamFailureCode(err)
+	if code == "" || !smartRouterTextProbeAccountEligible(account) || IsExplicitImageGenerationIntent(endpoint, requestedModel, body) {
+		return
+	}
+	model := gjson.GetBytes(body, "model").String()
+	target := resolveSmartRouterTextProbeTarget(account, model)
+	if result != nil && result.UpstreamModel != "" {
+		target.upstreamModel = result.UpstreamModel
+	}
+	if model == "" || !isSmartRouterGPTTextModel(target.upstreamModel) || IsExplicitImageGenerationIntent(endpoint, model, body) {
+		return
+	}
+	target.endpoint = endpoint
+	if _, alreadyCounted := request.failedAccounts[account.ID]; alreadyCounted {
+		return
+	}
+	if request.failedAccounts == nil {
+		request.failedAccounts = make(map[int64]struct{})
+	}
+	request.failedAccounts[account.ID] = struct{}{}
+	count := s.recordSmartRouterTextStreamFailure(account.ID, target, time.Now())
+	slog.WarnContext(ctx, "smart_router_text_stream_failed", "account_id", account.ID, "model", requestedModel,
+		"upstream_model", target.upstreamModel, "upstream_endpoint", endpoint, "error_code", code,
+		"qualifying_failures", count, "failure_window_seconds", int(smartRouterTextStreamFailureWindow.Seconds()),
+		"stream_pause", count == smartRouterTextStreamFailureThreshold)
+}
+
+func (s *OpenAIGatewayService) recordSmartRouterTextStreamFailure(accountID int64, target smartRouterTextProbeTarget, now time.Time) int {
+	s.smartRouterTextStreamMu.Lock()
+	defer s.smartRouterTextStreamMu.Unlock()
+
+	prior, _ := s.smartRouterTextProbeBlocks.Load(accountID)
+	previous, _ := prior.(smartRouterTextProbeTarget)
+	first, counted := s.smartRouterTextStreamFirst[accountID]
+	if previous.streamFailureAt.IsZero() && (!counted || now.Sub(first) > smartRouterTextStreamFailureWindow) {
+		if s.smartRouterTextStreamFirst == nil {
+			s.smartRouterTextStreamFirst = make(map[int64]time.Time)
+		}
+		s.smartRouterTextStreamFirst[accountID] = now
+		return 1
+	}
+	delete(s.smartRouterTextStreamFirst, accountID)
+	target.highReasoning = previous.highReasoning
+	target.streamFailureAt = now
+	if !now.After(previous.streamFailureAt) {
+		target.streamFailureAt = previous.streamFailureAt.Add(time.Nanosecond)
+	}
+	s.smartRouterTextProbeBlocks.Store(accountID, target)
+	return smartRouterTextStreamFailureThreshold
+}
+
+func (s *OpenAIGatewayService) expireSmartRouterTextStreamFailures(now time.Time) {
+	s.smartRouterTextStreamMu.Lock()
+	defer s.smartRouterTextStreamMu.Unlock()
+	for accountID, first := range s.smartRouterTextStreamFirst {
+		if now.Sub(first) > smartRouterTextStreamFailureWindow {
+			delete(s.smartRouterTextStreamFirst, accountID)
+		}
+	}
+}
+
+func smartRouterTextStreamFailureCode(err error) string {
+	if !shouldClassifyOpenAIUpstreamStreamReadError(err) || errors.Is(err, bufio.ErrTooLong) || IsOpenAIStreamClientDisconnect(err) {
+		return ""
+	}
+	var streamEvent *openAIChatStreamErrorEvent
+	if errors.As(err, &streamEvent) && streamEvent != nil && streamEvent.requestRejected {
+		return ""
+	}
+	if code, _, ok := OpenAIUpstreamStreamReadErrorDetails(err); ok {
+		return code
+	}
+	var failover *UpstreamFailoverError
+	if !errors.As(err, &failover) || failover == nil || failover.StatusCode != http.StatusBadGateway ||
+		failover.RequestScopedTransient || failover.Scope == GatewayFailureScopeRequest || failover.IsCredentialFailure() {
+		return ""
+	}
+	code := gjson.GetBytes(failover.ResponseBody, "error.code").String()
+	switch code {
+	case OpenAIUpstreamHTTP2StreamErrorCode, OpenAIUpstreamStreamReadErrorCode, OpenAIUpstreamStreamTruncatedCode:
+		return code
+	default:
+		return ""
+	}
 }
 
 func (s *OpenAIGatewayService) smartRouterTextProbeEnabled() bool {
@@ -349,6 +475,10 @@ func (s *OpenAIGatewayService) probeSmartRouterTextFirstOutput(ctx context.Conte
 	case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 		observation.outcome = textProbeUnavailable
 	case http.StatusOK:
+		if !target.streamFailureAt.IsZero() {
+			observation.outcome, observation.elapsed = readSmartRouterTextProbeCompletion(probeCtx, resp.Body, target.endpoint, started)
+			return observation
+		}
 		observation.outcome = readSmartRouterTextProbe(probeCtx, resp.Body)
 	default:
 		observation.outcome = textProbeInconclusive
@@ -420,12 +550,84 @@ func readSmartRouterTextProbe(ctx context.Context, body io.Reader) smartRouterTe
 		}
 		for _, path := range []string{"error.code", "response.error.code", "code"} {
 			switch gjson.Get(data, path).String() {
-			case "server_error", "upstream_error", "service_unavailable":
+			case "server_error", "upstream_error", "service_unavailable", OpenAIUpstreamHTTP2StreamErrorCode, OpenAIUpstreamStreamReadErrorCode, OpenAIUpstreamStreamTruncatedCode:
 				return textProbeUnavailable
 			}
 		}
 	}
 	return smartRouterTextProbeReadFailure(ctx)
+}
+
+func readSmartRouterTextProbeCompletion(ctx context.Context, body io.Reader, endpoint string, started time.Time) (smartRouterTextProbeOutcome, time.Duration) {
+	scanner := bufio.NewScanner(body)
+	scanner.Buffer(make([]byte, 4096), 256*1024)
+	frames := newBoundedGatewaySSEFrames(nil)
+	var chatTerminal openAIRawStreamTerminalState
+	var firstOutput time.Duration
+	var sawText bool
+	observe := func(frame openAICompatSSEFrame) smartRouterTextProbeOutcome {
+		if ctx.Err() != nil {
+			return smartRouterTextProbeReadFailure(ctx)
+		}
+		data := strings.TrimSpace(frame.Data)
+		if frame.EventType == "error" {
+			return textProbeUnavailable
+		}
+		if data == "[DONE]" {
+			if endpoint == "/v1/chat/completions" && sawText {
+				return textProbeHealthy
+			}
+			return textProbeInconclusive
+		}
+		if !gjson.Valid(data) {
+			return textProbeInconclusive
+		}
+		event := gjson.Parse(openAICompatPayloadWithEventType(data, frame.EventType))
+		if event.Get("error").IsObject() || event.Get("response.error").IsObject() {
+			return textProbeUnavailable
+		}
+		if !sawText && smartRouterTextProbeHasText(event) {
+			sawText = true
+			firstOutput = time.Since(started)
+		}
+		switch event.Get("type").String() {
+		case "error", "response.failed", "response.incomplete":
+			return textProbeUnavailable
+		case "response.completed", "response.done":
+			status := event.Get("response.status").String()
+			if endpoint == "/v1/responses" && sawText && (status == "" || status == "completed") {
+				return textProbeHealthy
+			}
+			return textProbeInconclusive
+		}
+		if endpoint == "/v1/chat/completions" && chatTerminal.ObserveDataLine(data) != nil {
+			return textProbeInconclusive
+		}
+		return ""
+	}
+	for scanner.Scan() {
+		frame, ready, err := frames.AddLine(scanner.Text())
+		if err != nil {
+			return textProbeInconclusive, firstOutput
+		}
+		if ready {
+			if outcome := observe(frame); outcome != "" {
+				return outcome, firstOutput
+			}
+		}
+	}
+	if scanner.Err() != nil || ctx.Err() != nil {
+		return smartRouterTextProbeReadFailure(ctx), firstOutput
+	}
+	if frame, ready := frames.Finish(); ready {
+		if outcome := observe(frame); outcome != "" {
+			return outcome, firstOutput
+		}
+	}
+	if sawText && chatTerminal.Terminated() {
+		return textProbeHealthy, firstOutput
+	}
+	return textProbeInconclusive, firstOutput
 }
 
 func smartRouterTextProbeHasText(event gjson.Result) bool {

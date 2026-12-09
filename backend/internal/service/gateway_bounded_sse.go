@@ -305,10 +305,10 @@ func ccPayloadError(payload string) error {
 		return errors.New("invalid Chat Completions stream JSON")
 	}
 	if e := gjson.Get(payload, "error"); e.Exists() && e.Type != gjson.Null {
-		return errors.New("upstream Chat Completions error event")
+		return newOpenAIChatStreamErrorEvent(payload)
 	}
 	if gjson.Get(payload, "type").String() == "error" {
-		return errors.New("upstream Chat Completions error event")
+		return newOpenAIChatStreamErrorEvent(payload)
 	}
 	for _, choice := range gjson.Get(payload, "choices").Array() {
 		reason := choice.Get("finish_reason")

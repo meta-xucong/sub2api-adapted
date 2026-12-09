@@ -740,6 +740,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	budgetEligible := reqStream && requestPlatform == service.PlatformOpenAI && !imageIntent && !responsesImageBridge && !compactScheduling && !needsResponses
 	var firstOutputDeadline time.Time
 	var firstOutputRoutingCtx context.Context
+	var streamFailures service.SmartRouterTextStreamRequest
 	cancelRouting := func() {}
 	defer func() { cancelRouting() }()
 	firstOutputBudgetExpired := func() bool {
@@ -997,6 +998,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			result, err := h.gatewayService.Forward(attemptCtx, c, account, attemptBody)
 			if responsesImageParsed != nil {
 				h.gatewayService.ReportSmartRouterImageResult(attemptCtx, account, responsesImageParsed, result, err, time.Since(forwardStart).Milliseconds())
+			} else if err != nil && !requireCompact {
+				h.gatewayService.ObserveSmartRouterTextStreamFailure(attemptCtx, &streamFailures, account, reqModel, resolveOpenAIUpstreamEndpoint(c, account, result), attemptBody, result, err)
 			}
 			return result, err
 		}()

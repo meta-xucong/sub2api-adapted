@@ -211,8 +211,8 @@ func TestSmartRouterTextProbeRequalifiesChangedMapping(t *testing.T) {
 	current := previous
 	current.upstreamModel = "gpt-beta"
 	gateway := &OpenAIGatewayService{}
-	require.Equal(t, "paused", gateway.applySmartRouterTextProbe(17, previous, textProbeSlow))
-	require.Equal(t, "requalified_after_route_change", gateway.applySmartRouterTextProbe(17, current, textProbeHealthy))
+	require.Equal(t, "paused", gateway.applySmartRouterTextProbe(17, previous, textProbeSlow, time.Now()))
+	require.Equal(t, "requalified_after_route_change", gateway.applySmartRouterTextProbe(17, current, textProbeHealthy, time.Now()))
 }
 
 func TestSmartRouterTextProbeSchedulingScope(t *testing.T) {
@@ -227,7 +227,7 @@ func TestSmartRouterTextProbeSchedulingScope(t *testing.T) {
 	cfg.Gateway.SmartRouter.Enabled = true
 	cfg.Gateway.SmartRouter.TextProbeEnabled = true
 	gateway := &OpenAIGatewayService{cfg: cfg}
-	gateway.applySmartRouterTextProbe(15, smartRouterTextProbeTarget{model: "gpt-alpha"}, textProbeSlow)
+	gateway.applySmartRouterTextProbe(15, smartRouterTextProbeTarget{model: "gpt-alpha"}, textProbeSlow, time.Now())
 	require.True(t, gateway.IsSmartRouterTextProbeRequestPaused(15, "gpt-beta", nil))
 	require.False(t, gateway.IsSmartRouterTextProbeRequestPaused(15, "gpt-beta", []byte(`{"tools":[{"type":"image_generation","model":"gpt-image-2"}]}`)))
 	callerExcluded := map[int64]struct{}{99: {}}
@@ -250,7 +250,7 @@ func TestSmartRouterTextProbePausesWholeTextAccountThroughScheduler(t *testing.T
 		concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{}),
 	}
 	target := smartRouterTextProbeTarget{model: "gpt-alpha"}
-	require.Equal(t, "paused", gateway.applySmartRouterTextProbe(account.ID, target, textProbeSlow))
+	require.Equal(t, "paused", gateway.applySmartRouterTextProbe(account.ID, target, textProbeSlow, time.Now()))
 	selection, _, err := gateway.SelectAccountWithScheduler(ctx, nil, "", "", "gpt-beta", nil, OpenAIUpstreamTransportAny, false)
 	require.ErrorIs(t, err, ErrNoAvailableAccounts)
 	require.Nil(t, selection)
@@ -260,7 +260,7 @@ func TestSmartRouterTextProbePausesWholeTextAccountThroughScheduler(t *testing.T
 	if selection.ReleaseFunc != nil {
 		selection.ReleaseFunc()
 	}
-	require.Equal(t, "recovered", gateway.applySmartRouterTextProbe(account.ID, target, textProbeHealthy))
+	require.Equal(t, "recovered", gateway.applySmartRouterTextProbe(account.ID, target, textProbeHealthy, time.Now()))
 	selection, _, err = gateway.SelectAccountWithScheduler(ctx, nil, "", "", "gpt-beta", nil, OpenAIUpstreamTransportAny, false)
 	require.NoError(t, err)
 	require.Equal(t, account.ID, selection.Account.ID)

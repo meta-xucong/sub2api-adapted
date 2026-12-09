@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/tidwall/gjson"
 )
 
 const (
@@ -22,6 +24,26 @@ const (
 // ErrOpenAIUpstreamStreamTruncated marks an upstream SSE stream that ended at
 // EOF — without a read error — before any terminal signal arrived.
 var ErrOpenAIUpstreamStreamTruncated = errors.New("upstream stream ended before any terminal chunk")
+
+type openAIChatStreamErrorEvent struct {
+	requestRejected bool
+}
+
+func (*openAIChatStreamErrorEvent) Error() string { return "upstream Chat Completions error event" }
+
+func newOpenAIChatStreamErrorEvent(payload string) error {
+	event := &openAIChatStreamErrorEvent{}
+	for _, value := range gjson.GetMany(payload, "error.code", "error.type", "error.status", "error.status_code", "code", "status", "status_code") {
+		if status := value.Int(); status >= 400 && status < 500 {
+			event.requestRejected = true
+		}
+		switch strings.ToLower(value.String()) {
+		case "invalid_request_error", "context_length_exceeded", "content_policy_violation", "model_not_found", "rate_limit_exceeded", "insufficient_quota", "authentication_error", "permission_error":
+			event.requestRejected = true
+		}
+	}
+	return event
+}
 
 type openAIUpstreamStreamReadError struct {
 	cause         error

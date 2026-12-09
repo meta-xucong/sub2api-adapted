@@ -390,7 +390,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 		// Keep legacy provider error matching separate from exact SSE field parsing.
 		if strings.TrimSpace(frame.EventType) == "error" {
-			streamErr = errors.New("upstream Chat Completions error event")
+			streamErr = newOpenAIChatStreamErrorEvent(payload)
 			return false
 		}
 		if payload != "" {
