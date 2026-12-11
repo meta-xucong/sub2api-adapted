@@ -1044,10 +1044,15 @@ func (s *SettingService) prepareSingleUnifiedGatewayRoutePricingDecision(ctx con
 		if nativePriced {
 			routeEstimate = nativeEstimate * maxMultiplier
 		}
-		inputTokens := max(req.BodyBytes, 0) / inflightInputBytesPerTokenEstimate
-		outputTokens := req.MaxTokens
-		if outputTokens <= 0 {
-			outputTokens = defaultInflightDefaultMaxTokens
+		var inputTokens, outputTokens int
+		if vision := req.visionTokens; vision != nil {
+			inputTokens, outputTokens = vision.input, vision.output
+		} else {
+			inputTokens = max(req.BodyBytes, 0) / inflightInputBytesPerTokenEstimate
+			outputTokens = req.MaxTokens
+			if outputTokens <= 0 {
+				outputTokens = defaultInflightDefaultMaxTokens
+			}
 		}
 		// The route card is the upstream base price. Apply the line multiplier
 		// and then the effective user/group multiplier; peak pricing is not stacked.

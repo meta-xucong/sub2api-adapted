@@ -323,6 +323,7 @@ type InflightEstimateRequest struct {
 	BodyBytes      int
 	MaxTokens      int
 	Kind           InflightEstimateKind
+	visionTokens   *inflightTokenCounts
 	ImageSize      string
 	ImageQuality   string
 	// Units 按次/按张数量（<=0 视为 1）。
@@ -455,10 +456,10 @@ func (d inflightEstimateDeps) rates(ctx context.Context, apiKey *APIKey) (text, 
 }
 
 func tokenCounts(cfg config.InflightReservationConfig, bodyBytes, maxTokens int) (int, int) {
-	inputTokens := 0
-	if bodyBytes > 0 {
-		inputTokens = bodyBytes / inflightInputBytesPerTokenEstimate
-	}
+	return boundedInflightTokenCounts(cfg, max(bodyBytes, 0)/inflightInputBytesPerTokenEstimate, maxTokens)
+}
+
+func boundedInflightTokenCounts(cfg config.InflightReservationConfig, inputTokens, maxTokens int) (int, int) {
 	if cfg.MaxInputTokens > 0 && inputTokens > cfg.MaxInputTokens {
 		inputTokens = cfg.MaxInputTokens
 	}
@@ -508,6 +509,9 @@ func (d inflightEstimateDeps) estimateOne(ctx context.Context, apiKey *APIKey, m
 	}
 
 	inputTokens, outputTokens := tokenCounts(cfg, req.BodyBytes, req.MaxTokens)
+	if vision := req.visionTokens; vision != nil {
+		inputTokens, outputTokens = vision.input, vision.output
+	}
 	tokenCost := func() float64 {
 		var pricing *ModelPricing
 		if resolved != nil && (resolved.Mode == BillingModeToken || resolved.Mode == "") && d.resolver != nil {
