@@ -280,7 +280,16 @@ func (s *GatewayService) ForwardAsResponses(
 		}
 
 		// Non-failover error: return Responses-formatted error to client
-		writeResponsesError(c, mapUpstreamStatusCode(resp.StatusCode), "server_error", upstreamMsg)
+		clientMessage := upstreamMsg
+		const wokeyClaudeBodyLimit = 32 * 1024 * 1024
+		if resp.StatusCode == http.StatusRequestEntityTooLarge && len(forwardedBody) > wokeyClaudeBodyLimit &&
+			account.Platform == PlatformAnthropic && isWokeyAPIKeyAccount(account) {
+			clientMessage = fmt.Sprintf(
+				"发往上游的请求体为 %.2f MiB，超过该 Claude 线路的 32 MiB 上限。请用更少或更小的图片整理会话后重试，或切换到支持更大请求体的线路。",
+				float64(len(forwardedBody))/(1024*1024),
+			)
+		}
+		writeResponsesError(c, mapUpstreamStatusCode(resp.StatusCode), "server_error", clientMessage)
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 	}
 

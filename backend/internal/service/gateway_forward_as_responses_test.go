@@ -779,6 +779,48 @@ func TestClaude55BridgeUsesMappedModelBeforeThinkingConversion(t *testing.T) {
 	}
 }
 
+func TestForwardAsResponses_WokeyClaudeOversizeErrorMessage(t *testing.T) {
+	const upstreamMessage = "Request body exceeds the Anthropic Messages limit."
+	largeBody := []byte(`{"model":"claude-sonnet-5-5","input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,` +
+		strings.Repeat("A", 33*1024*1024) + `"}]}],"stream":true}`)
+
+	for _, tt := range []struct {
+		name        string
+		baseURL     string
+		body        []byte
+		wantMessage string
+	}{
+		{"Wokey oversize", "https://api.wokey.ai", largeBody,
+			"33.00 MiB，超过该 Claude 线路的 32 MiB 上限。请用更少或更小的图片"},
+		{"Wokey small body", "https://api.wokey.ai",
+			[]byte(`{"model":"claude-sonnet-5-5","input":"hello","stream":true}`), upstreamMessage},
+		{"another upstream", "https://api.anthropic.com", largeBody, upstreamMessage},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			upstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusRequestEntityTooLarge,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body: io.NopCloser(strings.NewReader(
+					`{"error":{"code":"request_body_too_large","message":"` + upstreamMessage + `"}}`)),
+			}}
+			svc := &GatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+			account := &Account{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeAPIKey,
+				Credentials: map[string]any{"api_key": "fixture-key", "base_url": tt.baseURL}}
+
+			result, err := svc.ForwardAsResponses(context.Background(), c, account, tt.body, nil)
+			require.Nil(t, result)
+			require.EqualError(t, err, "upstream error: 413 "+upstreamMessage)
+			require.NotNil(t, upstream.lastReq)
+			require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+			require.Equal(t, "server_error", gjson.GetBytes(rec.Body.Bytes(), "error.code").String())
+			require.Contains(t, gjson.GetBytes(rec.Body.Bytes(), "error.message").String(), tt.wantMessage)
+		})
+	}
+}
+
 func TestForwardAsResponses_AnthropicContinuationReplaysPreviousResponseHistory(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
