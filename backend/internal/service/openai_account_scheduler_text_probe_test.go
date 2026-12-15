@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/stretchr/testify/require"
@@ -48,7 +47,7 @@ func testSmartRouterTextProbeUsesAccountMappingForAliases(t *testing.T, advanced
 	require.NoError(t, err)
 	require.True(t, selection.SmartRouterTextProbeProtected)
 
-	gateway.applySmartRouterTextProbe(account.ID, resolveSmartRouterTextProbeTarget(&account, "team-chat"), textProbeSlow, time.Now())
+	gateway.applySmartRouterTextProbe(account.ID, resolveSmartRouterTextProbeTarget(&account, "team-chat"), textProbeSlow)
 	selection, err = selectModel(ctx, "team-chat")
 	require.ErrorIs(t, err, ErrNoAvailableAccounts)
 	require.Nil(t, selection)
@@ -74,7 +73,7 @@ func TestSmartRouterTextProbeUsesTheWebSocketIngressModel(t *testing.T) {
 		Credentials: map[string]any{"model_mapping": map[string]any{"team-chat": "gpt-alpha"}},
 	}
 	gateway := &OpenAIGatewayService{cfg: cfg}
-	gateway.applySmartRouterTextProbe(account.ID, resolveSmartRouterTextProbeTarget(account, "team-chat"), textProbeSlow, time.Now())
+	gateway.applySmartRouterTextProbe(account.ID, resolveSmartRouterTextProbeTarget(account, "team-chat"), textProbeSlow)
 	text := []byte(`{"type":"response.create","model":"team-chat"}`)
 	image := []byte(`{"type":"response.create","model":"team-chat","tools":[{"type":"image_generation"}]}`)
 

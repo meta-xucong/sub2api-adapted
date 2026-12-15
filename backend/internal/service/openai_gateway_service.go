@@ -498,9 +498,9 @@ type OpenAIGatewayService struct {
 	smartRouterHealthTracker       *smartrouter.HealthTracker
 	smartRouterHealthLedger        SmartRouterHealthLedger
 
-	smartRouterTextProbeBlocks sync.Map // account ID to failed smartRouterTextProbeTarget
-	smartRouterTextStreamMu    sync.Mutex
-	smartRouterTextStreamFirst map[int64]time.Time // first distinct failure for each account
+	smartRouterTextProbeBlocks         sync.Map // account ID to failed smartRouterTextProbeTarget
+	smartRouterTextStreamMu            sync.Mutex
+	smartRouterTextStreamCooldownUntil map[int64]time.Time // account ID to stream cooldown deadline
 
 	openaiWSPassthroughDialer      openAIWSClientDialer
 	openaiWSSessionPreemptions     openAIWSSessionPreemptRegistry

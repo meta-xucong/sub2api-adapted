@@ -3,18 +3,15 @@ package service
 import (
 	"bytes"
 	"context"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"testing/iotest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -39,7 +36,7 @@ func streamPauseTestGateway() (*OpenAIGatewayService, *Account) {
 	}, account
 }
 
-func TestSmartRouterTextStreamFailurePausesAndRechecksSameProtocol(t *testing.T) {
+func TestSmartRouterTextStreamFailureFreezesTextOnFirstRequest(t *testing.T) {
 	resetOpenAIAdvancedSchedulerSettingCacheForTest()
 	ctx := context.Background()
 	gateway, account := streamPauseTestGateway()
@@ -47,27 +44,29 @@ func TestSmartRouterTextStreamFailurePausesAndRechecksSameProtocol(t *testing.T)
 	const delta = "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\n"
 	const providerError = "event: error\ndata: {\"error\":{\"code\":\"upstream_http2_stream_error\"}}\n\n"
 	body := []byte(`{"model":"gpt-6.2-sol","stream":true,"messages":[{"role":"user","content":"hello"}]}`)
-	stream := providerError
 	gateway.httpUpstream = smartRouterTextProbeMockUpstream{do: func(req *http.Request, id int64) (*http.Response, error) {
-		require.Equal(t, chat, req.URL.Path, "recheck must use the failed Chat route despite advertised Responses support")
+		require.Equal(t, chat, req.URL.Path)
 		require.Equal(t, account.ID, id)
 		payload, err := io.ReadAll(req.Body)
 		require.NoError(t, err)
 		require.Equal(t, "gpt-6.2-sol", gjson.GetBytes(payload, "model").String())
-		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(stream))}, nil
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(delta + providerError)),
+		}, nil
 	}}
-	observeFailedAttempt := func(request *SmartRouterTextStreamRequest) {
-		c, _ := gin.CreateTestContext(httptest.NewRecorder())
-		c.Request = httptest.NewRequest(http.MethodPost, chat, bytes.NewReader(body))
-		result, err := gateway.ForwardAsChatCompletions(ctx, c, account, body, "", "")
-		require.ErrorContains(t, err, "upstream Chat Completions error event")
-		gateway.ObserveSmartRouterTextStreamFailure(ctx, request, account, "gpt-6.2-sol", GetActualOpenAIUpstreamEndpoint(c), body, result, err)
-	}
-	firstRequest := &SmartRouterTextStreamRequest{}
-	observeFailedAttempt(firstRequest)
-	observeFailedAttempt(firstRequest)
-	require.False(t, gateway.IsSmartRouterTextProbePaused(account.ID))
-	observeFailedAttempt(&SmartRouterTextStreamRequest{})
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, chat, bytes.NewReader(body))
+	result, err := gateway.ForwardAsChatCompletions(ctx, c, account, body, "", "")
+	require.ErrorContains(t, err, "upstream Chat Completions error event")
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Contains(t, recorder.Body.String(), "OK")
+
+	request := &SmartRouterTextStreamRequest{}
+	endpoint := GetActualOpenAIUpstreamEndpoint(c)
+	gateway.ObserveSmartRouterTextStreamFailure(ctx, request, account, "gpt-6.2-sol", endpoint, body, result, err)
 	require.True(t, gateway.IsSmartRouterTextProbePaused(account.ID))
 
 	selection, _, err := gateway.SelectAccountWithScheduler(ctx, nil, "", "", "gpt-6.1-terra", nil, OpenAIUpstreamTransportAny, false)
@@ -80,21 +79,10 @@ func TestSmartRouterTextStreamFailurePausesAndRechecksSameProtocol(t *testing.T)
 		selection.ReleaseFunc()
 	}
 
-	repo := &smartRouterTextProbeAccountTestRepo{accounts: []Account{*account}}
-	worker := NewSmartRouterCalibrationService(repo, gateway, nil, gateway.cfg)
-	worker.textProbeUsage = &smartRouterTextProbeUsageTestRepo{models: []usagestats.ModelStat{{Model: "gpt-6.1-terra", Requests: 10}}}
-	for _, broken := range []string{delta, delta + providerError} {
-		stream = broken
-		worker.runTextProbeRound(ctx, nil)
-		require.True(t, gateway.IsSmartRouterTextProbePaused(account.ID), "first text followed by a broken stream cannot recover the route")
-	}
-	stream = delta + "data: [DONE]\n\n"
-	worker.runTextProbeRound(ctx, nil)
-	require.False(t, gateway.IsSmartRouterTextProbePaused(account.ID))
-	stream = providerError
-	observeFailedAttempt(firstRequest)
-	observeFailedAttempt(&SmartRouterTextStreamRequest{})
-	require.False(t, gateway.IsSmartRouterTextProbePaused(account.ID), "recovery clears the count and a prior request's retry remains deduplicated")
+	gateway.expireSmartRouterTextStreamCooldowns(gateway.smartRouterTextStreamCooldownUntil[account.ID])
+	streamErr := newOpenAIUpstreamStreamReadError(io.ErrUnexpectedEOF)
+	gateway.ObserveSmartRouterTextStreamFailure(ctx, request, account, "gpt-6.2-sol", endpoint, body, result, streamErr)
+	require.False(t, gateway.IsSmartRouterTextProbePaused(account.ID), "the same request cannot start another cooldown")
 }
 
 func TestSmartRouterTextStreamFailureIgnoresNonTextAndUnclassifiedErrors(t *testing.T) {
@@ -125,77 +113,47 @@ func TestSmartRouterTextStreamFailureIgnoresNonTextAndUnclassifiedErrors(t *test
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gateway, account := streamPauseTestGateway()
-			for range 2 {
-				gateway.ObserveSmartRouterTextStreamFailure(tc.ctx, &SmartRouterTextStreamRequest{}, account, "gpt-6.2-sol", responses, tc.body, tc.result, tc.err)
-			}
+			gateway.ObserveSmartRouterTextStreamFailure(tc.ctx, &SmartRouterTextStreamRequest{}, account, "gpt-6.2-sol", responses, tc.body, tc.result, tc.err)
 			require.False(t, gateway.IsSmartRouterTextProbePaused(account.ID))
-			require.Empty(t, gateway.smartRouterTextStreamFirst)
+			require.Empty(t, gateway.smartRouterTextStreamCooldownUntil)
 		})
 	}
 }
 
-func TestSmartRouterTextStreamFailureSupersedesEarlierProbe(t *testing.T) {
+func TestSmartRouterTextStreamCooldownExpiresWithoutAProbe(t *testing.T) {
+	resetOpenAIAdvancedSchedulerSettingCacheForTest()
 	gateway, account := streamPauseTestGateway()
-	ctx := context.Background()
-	const responses = "/v1/responses"
-	body := []byte(`{"model":"gpt-6.2-sol","stream":true}`)
-	target := resolveSmartRouterTextProbeTarget(account, "gpt-6.2-sol")
-	gateway.runTextProbeForAccount(ctx, time.Now().Add(-time.Second), account, target, false,
-		func(context.Context, *Account, smartRouterTextProbeTarget) smartRouterTextProbeObservation {
-			for range 2 {
-				gateway.ObserveSmartRouterTextStreamFailure(ctx, &SmartRouterTextStreamRequest{}, account, target.model, responses, body, nil, &UpstreamFailoverError{
-					StatusCode: http.StatusBadGateway, ResponseBody: []byte(`{"error":{"code":"upstream_http2_stream_error"}}`),
-				})
-			}
-			return smartRouterTextProbeObservation{outcome: textProbeHealthy, elapsed: time.Second}
-		})
-	require.True(t, gateway.IsSmartRouterTextProbePaused(account.ID), "a probe started before the 502 cannot resume this account")
-}
-
-func TestSmartRouterTextStreamFailureWindowIsPerAccount(t *testing.T) {
-	gateway, account := streamPauseTestGateway()
-	target := resolveSmartRouterTextProbeTarget(account, "gpt-6.2-sol")
 	now := time.Now()
-	otherID := account.ID + 1
-	require.Equal(t, 1, gateway.recordSmartRouterTextStreamFailure(account.ID, target, now))
-	require.Equal(t, 1, gateway.recordSmartRouterTextStreamFailure(otherID, target, now))
+	require.Equal(t, now, gateway.freezeSmartRouterTextAfterStreamFailure(account.ID, now.Add(-5*time.Minute)))
 	require.False(t, gateway.IsSmartRouterTextProbePaused(account.ID))
-	require.False(t, gateway.IsSmartRouterTextProbePaused(otherID))
-	require.Equal(t, 2, gateway.recordSmartRouterTextStreamFailure(otherID, target, now.Add(5*time.Minute)))
-	require.True(t, gateway.IsSmartRouterTextProbePaused(otherID))
-	outside := now.Add(5*time.Minute + time.Nanosecond)
-	require.Equal(t, 1, gateway.recordSmartRouterTextStreamFailure(account.ID, target, outside))
-	require.False(t, gateway.IsSmartRouterTextProbePaused(account.ID))
-	gateway.expireSmartRouterTextStreamFailures(outside.Add(6 * time.Minute))
-	require.Empty(t, gateway.smartRouterTextStreamFirst)
-	require.True(t, gateway.IsSmartRouterTextProbePaused(otherID))
+	selection, _, err := gateway.SelectAccountWithScheduler(context.Background(), nil, "", "", "gpt-6.1-terra", nil, OpenAIUpstreamTransportAny, false)
+	require.NoError(t, err)
+	require.Equal(t, account.ID, selection.Account.ID)
+	if selection.ReleaseFunc != nil {
+		selection.ReleaseFunc()
+	}
+	require.Contains(t, gateway.smartRouterTextStreamCooldownUntil, account.ID, "scheduling honors the deadline before periodic cleanup")
+	gateway.expireSmartRouterTextStreamCooldowns(now)
+	require.Empty(t, gateway.smartRouterTextStreamCooldownUntil)
+
+	until := gateway.freezeSmartRouterTextAfterStreamFailure(account.ID, now)
+	require.Equal(t, now.Add(5*time.Minute), until)
+	require.Equal(t, until, gateway.freezeSmartRouterTextAfterStreamFailure(account.ID, now.Add(time.Minute)))
+	require.True(t, gateway.IsSmartRouterTextProbePaused(account.ID))
+	require.False(t, gateway.IsSmartRouterTextProbePaused(account.ID+1))
 }
 
-func TestSmartRouterTextProbeCompletionChecksTerminalEventAndReadError(t *testing.T) {
-	const responses = "/v1/responses"
-	const chat = "/v1/chat/completions"
-	const responseText = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n"
-	const responseDone = "event: response.completed\ndata: {\"response\":{\"status\":\"completed\"}}\n\n"
-	const chatTextDone = "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\n"
-	for _, tc := range []struct {
-		name, endpoint, stream string
-		readError              error
-		want                   smartRouterTextProbeOutcome
-	}{
-		{"responses completed", responses, responseText + responseDone, nil, textProbeHealthy},
-		{"responses text then EOF", responses, responseText, nil, textProbeInconclusive},
-		{"responses upstream failure", responses, responseText + "data: {\"type\":\"response.failed\"}\n\n", nil, textProbeUnavailable},
-		{"chat finish reason then clean EOF", chat, chatTextDone, nil, textProbeHealthy},
-		{"chat finish reason then HTTP2 reset", chat, chatTextDone, errors.New("stream error: stream ID 5; INTERNAL_ERROR"), textProbeInconclusive},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var body io.Reader = strings.NewReader(tc.stream)
-			if tc.readError != nil {
-				body = io.MultiReader(body, iotest.ErrReader(tc.readError))
-			}
-			outcome, firstOutput := readSmartRouterTextProbeCompletion(context.Background(), body, tc.endpoint, time.Now().Add(-time.Second))
-			require.Equal(t, tc.want, outcome)
-			require.GreaterOrEqual(t, firstOutput, time.Second)
-		})
-	}
+func TestSmartRouterTextStreamCooldownDoesNotOverrideProbePause(t *testing.T) {
+	gateway, account := streamPauseTestGateway()
+	target := resolveSmartRouterTextProbeTarget(account, "gpt-6.2-sol")
+	until := gateway.freezeSmartRouterTextAfterStreamFailure(account.ID, time.Now())
+	require.Equal(t, "none", gateway.applySmartRouterTextProbe(account.ID, target, textProbeHealthy))
+	require.True(t, gateway.IsSmartRouterTextProbePaused(account.ID), "a healthy probe cannot shorten the stream cooldown")
+
+	require.Equal(t, "paused", gateway.applySmartRouterTextProbe(account.ID, target, textProbeSlow))
+	gateway.expireSmartRouterTextStreamCooldowns(until)
+	require.True(t, gateway.IsSmartRouterTextProbePaused(account.ID), "expiry cannot lift a probe pause")
+
+	require.Equal(t, "recovered", gateway.applySmartRouterTextProbe(account.ID, target, textProbeHealthy))
+	require.False(t, gateway.IsSmartRouterTextProbePaused(account.ID))
 }
