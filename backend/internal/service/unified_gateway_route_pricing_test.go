@@ -1142,6 +1142,10 @@ type routePricingAccountRepoFake struct {
 	accounts []Account
 }
 
+func (r *routePricingAccountRepoFake) ListByGroup(context.Context, int64) ([]Account, error) {
+	return r.accounts, nil
+}
+
 func (r *routePricingAccountRepoFake) ListSchedulableByGroupID(context.Context, int64) ([]Account, error) {
 	return append([]Account(nil), r.accounts...), nil
 }

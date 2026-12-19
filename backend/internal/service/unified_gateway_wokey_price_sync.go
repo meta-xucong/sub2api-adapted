@@ -1508,118 +1508,130 @@ func mergeWokeyPriceCardsForAccounts(cfg UnifiedGatewayRoutePricingConfig, accou
 	}
 	counts := wokeyMergeCounts{Reasons: []string{}}
 	result := make([]UnifiedGatewayRoutePricingEntry, 0, len(cfg.Entries)+len(accountIDs))
-	managedByKey := make(map[string]struct{})
-	manualExactImageByAccountModel := make(map[string]struct{})
-	for _, entry := range cfg.Entries {
-		if entry.Source == "" && entry.Kind == UnifiedGatewayRoutePricingImage && entry.ImagePricingMode == "" {
-			manualExactImageByAccountModel[fmt.Sprintf("%d\x00%s", entry.AccountID, entry.Model)] = struct{}{}
-		}
-		if entry.Source == UnifiedGatewayWokeySource {
-			if _, inScope := selected[entry.AccountID]; inScope {
-				continue
-			}
-			result = append(result, entry)
-			continue
-		}
-		result = append(result, entry)
-	}
+	// The selected Wokey accounts follow the verified catalog. A manual or
+	// previous managed card is a fallback only when a matching SKU is absent.
 	candidateLists := make(map[int64]map[string]UnifiedGatewayRoutePricingEntry, len(accountIDs))
+	supplierByAlias := make(map[int64]map[string]string, len(accountIDs))
+	imageModes := make(map[int64]map[string]UnifiedGatewayImagePricingMode, len(accountIDs))
+	entryKey := func(e UnifiedGatewayRoutePricingEntry) string {
+		return unifiedGatewayRoutePricingKey(cfg.TargetGroupID, e.AccountID, e.Model, e.Kind, e.ImagePricingMode, e.ImageSize, e.ImageQuality, e.VideoResolution, e.VideoDurationSeconds)
+	}
 	for _, accountID := range accountIDs {
 		byKey := make(map[string]UnifiedGatewayRoutePricingEntry)
 		account, hasAccount := accountsByID[accountID]
+		aliases := make(map[string]string)
+		modes := make(map[string]UnifiedGatewayImagePricingMode)
+		for alias, supplier := range account.GetModelMapping() {
+			alias, supplier = strings.TrimSpace(alias), strings.TrimSpace(supplier)
+			if alias != "" && supplier != "" && alias != supplier && !strings.Contains(alias, "*") && !strings.Contains(supplier, "*") {
+				aliases[alias] = supplier
+			}
+		}
+		add := func(model string, template UnifiedGatewayRoutePricingEntry) {
+			if hasAccount && isWokeyOpenAIGrokAPIKeyAccount(&account) &&
+				(isWokeyNativeClaudeModelID(template.Model) || isWokeyNativeClaudeModelID(model)) {
+				return
+			}
+			if template.TimeOfDayTokenPrice != nil && !isSupportedWokeyTimeOfDayModel(model) {
+				return
+			}
+			entry := template
+			entry.AccountID, entry.Model = accountID, model
+			entry.SourceCatalogSHA256, entry.SourceFX = catalogHash, fx.String()
+			if entry.SourceFetchedAt == nil {
+				now := time.Now().UTC()
+				entry.SourceFetchedAt = &now
+			}
+			if entry.Kind == UnifiedGatewayRoutePricingImage {
+				modes[model] = entry.ImagePricingMode
+			}
+			byKey[entryKey(entry)] = entry
+		}
 		for _, set := range candidates {
 			for _, template := range set.Cards {
-				if hasAccount && isWokeyOpenAIGrokAPIKeyAccount(&account) && isWokeyNativeClaudeModelID(template.Model) {
-					continue
+				if _, usesMappedSupplier := aliases[template.Model]; !usesMappedSupplier {
+					add(template.Model, template)
 				}
-				entry := template
-				entry.AccountID = accountID
-				entry.SourceCatalogSHA256 = catalogHash
-				entry.SourceFX = fx.String()
-				if entry.SourceFetchedAt == nil {
-					now := time.Now().UTC()
-					entry.SourceFetchedAt = &now
-				}
-				key := unifiedGatewayRoutePricingKey(cfg.TargetGroupID, entry.AccountID, entry.Model, entry.Kind, entry.ImagePricingMode, entry.ImageSize, entry.ImageQuality, entry.VideoResolution, entry.VideoDurationSeconds)
-				byKey[key] = entry
+			}
+		}
+		for alias, supplier := range aliases {
+			for _, template := range candidates[supplier].Cards {
+				add(alias, template)
 			}
 		}
 		candidateLists[accountID] = byKey
+		supplierByAlias[accountID] = aliases
+		imageModes[accountID] = modes
+	}
+	preserveReason := func(entry UnifiedGatewayRoutePricingEntry) string {
+		supplier := entry.Model
+		if mapped := supplierByAlias[entry.AccountID][entry.Model]; mapped != "" {
+			supplier = mapped
+		}
+		return unsupported[supplier]
 	}
 	for _, entry := range cfg.Entries {
-		if entry.Source != UnifiedGatewayWokeySource {
-			continue
-		}
 		if _, inScope := selected[entry.AccountID]; !inScope {
+			result = append(result, entry)
 			continue
 		}
-		if account, known := accountsByID[entry.AccountID]; known &&
+		if account, known := accountsByID[entry.AccountID]; known && entry.Source == UnifiedGatewayWokeySource &&
 			isWokeyOpenAIGrokAPIKeyAccount(&account) && isWokeyNativeClaudeModelID(entry.Model) {
-			// A route-policy exclusion is not a transient catalog failure;
-			// remove only this managed card for the selected OpenAI/Grok route.
 			continue
 		}
-		key := unifiedGatewayRoutePricingKey(cfg.TargetGroupID, entry.AccountID, entry.Model, entry.Kind, entry.ImagePricingMode, entry.ImageSize, entry.ImageQuality, entry.VideoResolution, entry.VideoDurationSeconds)
-		if candidate, ok := candidateLists[entry.AccountID][key]; ok {
-			if candidate.Kind == UnifiedGatewayRoutePricingToken && candidate.LongContextTokenBasePrice == nil && entry.LongContextTokenBasePrice != nil {
-				if reason, partial := unsupported[candidate.Model]; partial {
+		if candidate, ok := candidateLists[entry.AccountID][entryKey(entry)]; ok {
+			// Preserve a previously verified long-context band only when
+			// the newly returned supplier catalog is explicitly partial.
+			if candidate.Kind == UnifiedGatewayRoutePricingToken && candidate.LongContextTokenBasePrice == nil &&
+				entry.Source == UnifiedGatewayWokeySource && entry.LongContextTokenBasePrice != nil {
+				if reason := preserveReason(entry); reason != "" {
 					candidate.LongContextTokenBasePrice = entry.LongContextTokenBasePrice
+					candidate.SourceSKUs = append([]UnifiedGatewayWokeySourceSKU(nil), candidate.SourceSKUs...)
 					for _, source := range entry.SourceSKUs {
 						if strings.HasPrefix(source.SKUID, "prompt_tier:") {
 							candidate.SourceSKUs = append(candidate.SourceSKUs, source)
 						}
 					}
-					candidate.SyncState = "unsupported"
-					candidate.SyncReason = reason
+					candidate.SyncState, candidate.SyncReason = "unsupported", reason
+					candidateLists[entry.AccountID][entryKey(entry)] = candidate
 					counts.Unsupported++
 					counts.Reasons = append(counts.Reasons, fmt.Sprintf("%s:%s", candidate.Model, reason))
 				}
 			}
-			result = append(result, candidate)
-			delete(candidateLists[entry.AccountID], key)
+			continue
+		}
+		if mode, hasNewImage := imageModes[entry.AccountID][entry.Model]; hasNewImage &&
+			entry.Kind == UnifiedGatewayRoutePricingImage && mode != entry.ImagePricingMode {
+			// A verified change between flat and tiered image pricing replaces
+			// the old pricing scheme; the two schemes cannot coexist.
+			continue
+		}
+		if entry.Source != UnifiedGatewayWokeySource {
+			result = append(result, entry)
 			continue
 		}
 		if entry.TimeOfDayTokenPrice == nil {
 			entry.SourceFX = fx.String()
 		}
-		if reason, present := unsupported[entry.Model]; present {
-			entry.SyncState = "unsupported"
-			entry.SyncReason = reason
-			counts.Unsupported++
-			counts.Reasons = append(counts.Reasons, fmt.Sprintf("%s:%s", entry.Model, reason))
-		} else if !catalogModelReturned(catalog, entry.Model) {
-			entry.SyncState = "not_returned"
-			entry.SyncReason = "model_not_returned"
-			counts.NotReturned++
-			counts.Reasons = append(counts.Reasons, fmt.Sprintf("%s:model_not_returned", entry.Model))
-		} else {
-			entry.SyncState = "unsupported"
-			entry.SyncReason = "route_card_not_expressible"
-			counts.Unsupported++
-			counts.Reasons = append(counts.Reasons, fmt.Sprintf("%s:route_card_not_expressible", entry.Model))
+		supplier := entry.Model
+		if mapped := supplierByAlias[entry.AccountID][entry.Model]; mapped != "" {
+			supplier = mapped
 		}
+		if reason := preserveReason(entry); reason != "" {
+			entry.SyncState, entry.SyncReason = "unsupported", reason
+			counts.Unsupported++
+		} else if !catalogModelReturned(catalog, supplier) {
+			entry.SyncState, entry.SyncReason = "not_returned", "model_not_returned"
+			counts.NotReturned++
+		} else {
+			entry.SyncState, entry.SyncReason = "unsupported", "route_card_not_expressible"
+			counts.Unsupported++
+		}
+		counts.Reasons = append(counts.Reasons, fmt.Sprintf("%s:%s", entry.Model, entry.SyncReason))
 		result = append(result, entry)
 	}
 	for _, accountID := range accountIDs {
-		for key, candidate := range candidateLists[accountID] {
-			if candidate.Kind == UnifiedGatewayRoutePricingImage && candidate.ImagePricingMode == UnifiedGatewayImagePricingFlatPerImage {
-				accountModelKey := fmt.Sprintf("%d\x00%s", candidate.AccountID, candidate.Model)
-				if _, conflict := manualExactImageByAccountModel[accountModelKey]; conflict {
-					counts.Conflict++
-					counts.Reasons = append(counts.Reasons, fmt.Sprintf("%s:manual_conflict", candidate.Model))
-					continue
-				}
-			}
-			manualKey := unifiedGatewayRoutePricingKey(cfg.TargetGroupID, candidate.AccountID, candidate.Model, candidate.Kind, candidate.ImagePricingMode, candidate.ImageSize, candidate.ImageQuality, candidate.VideoResolution, candidate.VideoDurationSeconds)
-			if hasManualExactKey(cfg.Entries, manualKey, cfg.TargetGroupID) {
-				counts.Conflict++
-				counts.Reasons = append(counts.Reasons, fmt.Sprintf("%s:manual_conflict", candidate.Model))
-				continue
-			}
-			if _, exists := managedByKey[key]; exists {
-				continue
-			}
-			managedByKey[key] = struct{}{}
+		for _, candidate := range candidateLists[accountID] {
 			result = append(result, candidate)
 		}
 	}
@@ -1647,19 +1659,6 @@ func catalogModelReturned(catalog *wokeyCatalog, model string) bool {
 	_, inImages := catalog.Images[model]
 	_, inVideos := catalog.Videos[model]
 	return inPricing || inImages || inVideos
-}
-
-func hasManualExactKey(entries []UnifiedGatewayRoutePricingEntry, candidateKey string, groupID int64) bool {
-	for _, entry := range entries {
-		if entry.Source != "" {
-			continue
-		}
-		key := unifiedGatewayRoutePricingKey(groupID, entry.AccountID, entry.Model, entry.Kind, entry.ImagePricingMode, entry.ImageSize, entry.ImageQuality, entry.VideoResolution, entry.VideoDurationSeconds)
-		if key == candidateKey {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *SettingService) StartWokeyPriceSync() error {
@@ -1815,7 +1814,8 @@ func (s *SettingService) wokeyAdminOptions(ctx context.Context, groupID int64) (
 	if err != nil || len(groups) != 1 || groups[0].ID != groupID || groups[0].Platform != PlatformComposite || !groups[0].IsActive() {
 		return nil, nil, ErrUnifiedGatewayWokeySyncScope
 	}
-	accounts, err := s.routePricingAccountRepo.ListSchedulableByGroupID(ctx, groupID)
+	// Catalog refresh is read-only and must not depend on live dispatch health.
+	accounts, err := s.routePricingAccountRepo.ListByGroup(ctx, groupID)
 	if err != nil {
 		return nil, nil, err
 	}

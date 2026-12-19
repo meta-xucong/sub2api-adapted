@@ -110,8 +110,8 @@ func readYeTokenActualAmount(body io.Reader, requestID string) (decimal.Decimal,
 
 // Use the selected account's verified alias for route pricing only; keep
 // the resolved upstream model for native costs and usage reporting.
-func unifiedGatewayYeTokenRouteBillingModel(ctx context.Context, account *Account, billingModel string) string {
-	if !isYeTokenAPIKeyAccount(account) {
+func unifiedGatewayManagedRouteBillingModel(ctx context.Context, account *Account, billingModel string) string {
+	if !isYeTokenAPIKeyAccount(account) && !isWokeyAPIKeyAccount(account) {
 		return billingModel
 	}
 	decision, ok := UnifiedGatewayRoutePricingDecisionFromContext(ctx)

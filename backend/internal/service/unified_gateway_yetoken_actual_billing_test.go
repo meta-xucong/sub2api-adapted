@@ -163,12 +163,12 @@ func TestYeTokenGuomoUsesMatchedAliasAndExactReceipt(t *testing.T) {
 		InputPerMillion: &input, OutputPerMillion: &output, CacheReadPerMillion: &cache,
 	}
 	ctx := WithUnifiedGatewayRoutePricingDecision(context.Background(), decision)
-	require.Equal(t, requested, unifiedGatewayYeTokenRouteBillingModel(ctx, a, upstream))
-	require.Equal(t, "unrelated-model", unifiedGatewayYeTokenRouteBillingModel(ctx, a, "unrelated-model"))
-	require.Equal(t, upstream, unifiedGatewayYeTokenRouteBillingModel(context.Background(), a, upstream))
+	require.Equal(t, requested, unifiedGatewayManagedRouteBillingModel(ctx, a, upstream))
+	require.Equal(t, "unrelated-model", unifiedGatewayManagedRouteBillingModel(ctx, a, "unrelated-model"))
+	require.Equal(t, upstream, unifiedGatewayManagedRouteBillingModel(context.Background(), a, upstream))
 	other := *a
 	other.ID = 27
-	require.Equal(t, upstream, unifiedGatewayYeTokenRouteBillingModel(ctx, &other, upstream))
+	require.Equal(t, upstream, unifiedGatewayManagedRouteBillingModel(ctx, &other, upstream))
 
 	key := &APIKey{GroupID: routePricingInt64Ptr(16)}
 	cost := &CostBreakdown{TotalCost: 0.000011703, ActualCost: 0.0000146288}

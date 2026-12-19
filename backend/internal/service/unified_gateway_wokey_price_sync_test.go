@@ -514,7 +514,7 @@ func TestWokeyPriceQuantizationPrecisionAndPositiveRoundToZero(t *testing.T) {
 	require.ErrorContains(t, err, "rounds to zero")
 }
 
-func TestWokeyPriceCardMergePreservesManualUnselectedAndLastGoodCards(t *testing.T) {
+func TestWokeyPriceCardMergeReplacesManualAndPreservesUnselectedAndLastGoodCards(t *testing.T) {
 	catalog := parseWokeyFixture(t)
 	fx := decimal.RequireFromString("6.9")
 	candidates, unsupported := buildWokeyPriceCards(catalog, fx)
@@ -530,7 +530,7 @@ func TestWokeyPriceCardMergePreservesManualUnselectedAndLastGoodCards(t *testing
 	cfg := UnifiedGatewayRoutePricingConfig{TargetGroupID: 7, Revision: 4, Entries: []UnifiedGatewayRoutePricingEntry{oldNotReturned, unselected, manualConflict}}
 	entries, counts := mergeWokeyPriceCards(cfg, []int64{42}, candidates, unsupported, catalog, catalog.Hash, fx)
 
-	require.GreaterOrEqual(t, counts.Conflict, 1)
+	require.Zero(t, counts.Conflict)
 	require.Equal(t, 1, counts.NotReturned)
 	require.Contains(t, counts.Reasons, "retired-model:model_not_returned")
 	var retainedNotReturned, retainedUnselected *UnifiedGatewayRoutePricingEntry
@@ -548,10 +548,15 @@ func TestWokeyPriceCardMergePreservesManualUnselectedAndLastGoodCards(t *testing
 	require.Equal(t, oldNotReturned.SourceSKUs, retainedNotReturned.SourceSKUs)
 	require.NotNil(t, retainedUnselected)
 	require.Equal(t, "current", retainedUnselected.SyncState, "an unselected account is untouched")
+	found := false
 	for _, entry := range entries {
-		require.False(t, entry.AccountID == 42 && entry.Model == "claude-haiku-5-5" && entry.Source == UnifiedGatewayWokeySource,
-			"the manual key conflict must not create a managed card")
+		if entry.AccountID == 42 && entry.Model == "claude-haiku-5-5" {
+			require.False(t, found, "one price only")
+			require.Equal(t, UnifiedGatewayWokeySource, entry.Source)
+			found = true
+		}
 	}
+	require.True(t, found)
 }
 
 func TestWokeyClaudePriceCardsAreExcludedPerOpenAICompatibleAccount(t *testing.T) {
@@ -643,7 +648,7 @@ func TestWokeyImageCardDoesNotConflictWithManualDifferentKindsForSameModel(t *te
 	require.Zero(t, counts.Conflict)
 }
 
-func TestWokeyFlatImageConflictSkipsOnlyCandidateAndPreservesSnapshot(t *testing.T) {
+func TestWokeyFlatImageReplacesConflictingManualImageAndPreservesSnapshot(t *testing.T) {
 	catalog := parseWokeyFixture(t)
 	candidates, unsupported := buildWokeyPriceCards(catalog, decimal.RequireFromString("6.9"))
 	manualImage := UnifiedGatewayRoutePricingEntry{
@@ -653,8 +658,7 @@ func TestWokeyFlatImageConflictSkipsOnlyCandidateAndPreservesSnapshot(t *testing
 	cfg := UnifiedGatewayRoutePricingConfig{TargetGroupID: 7, Revision: 4, Entries: []UnifiedGatewayRoutePricingEntry{manualImage}}
 	entries, counts := mergeWokeyPriceCards(cfg, []int64{42}, candidates, unsupported, catalog, catalog.Hash, decimal.RequireFromString("6.9"))
 
-	require.Equal(t, 1, counts.Conflict)
-	require.Contains(t, counts.Reasons, "gpt-image-2.5:manual_conflict")
+	require.Zero(t, counts.Conflict)
 	var retainedManual, managedImage, managedToken, managedVideo bool
 	for _, entry := range entries {
 		if entry.AccountID == 42 && entry.Model == "gpt-image-2.5" {
@@ -668,8 +672,8 @@ func TestWokeyFlatImageConflictSkipsOnlyCandidateAndPreservesSnapshot(t *testing
 		managedToken = managedToken || entry.Source == UnifiedGatewayWokeySource && entry.Kind == UnifiedGatewayRoutePricingToken
 		managedVideo = managedVideo || entry.Source == UnifiedGatewayWokeySource && entry.Kind == UnifiedGatewayRoutePricingVideo
 	}
-	require.True(t, retainedManual, "keep the conflicting manual card unchanged")
-	require.False(t, managedImage, "skip only the incompatible flat image candidate")
+	require.False(t, retainedManual, "a verified flat quote replaces the manual scheme")
+	require.True(t, managedImage, "publish the verified flat image price")
 	require.True(t, managedToken, "publish unrelated token cards from the same catalog")
 	require.True(t, managedVideo, "publish unrelated video cards from the same catalog")
 
@@ -1451,4 +1455,32 @@ func TestWokeyCASConflictReReadsAndPreservesNewAdminSettings(t *testing.T) {
 func routePricingTestTime() *time.Time {
 	value := time.Date(2026, time.October, 9, 0, 0, 0, 0, time.UTC)
 	return &value
+}
+
+func TestWokeyCatalogProjectsExplicitSupplierAliasesAndLeavesUnverifiedManualFallback(t *testing.T) {
+	catalog := parseWokeyFixture(t)
+	fx := decimal.RequireFromString("6.9")
+	candidates, unsupported := buildWokeyPriceCards(catalog, fx)
+	original := candidates["gpt-image-2.5"].Cards
+	require.NotEmpty(t, original)
+	account := Account{ID: 42, Type: AccountTypeAPIKey, Platform: PlatformOpenAI, Credentials: map[string]any{
+		"base_url": "https://api.wokey.ai", "model_mapping": map[string]any{"public-image": "gpt-image-2.5", "unquoted-image": "missing-upstream"},
+	}}
+	manual := UnifiedGatewayRoutePricingEntry{AccountID: 42, Model: "public-image", Kind: UnifiedGatewayRoutePricingImage, ImagePricingMode: UnifiedGatewayImagePricingFlatPerImage, UnitPrice: routePricingFloat(99)}
+	fallback := manual
+	fallback.Model = "unquoted-image"
+	cfg := UnifiedGatewayRoutePricingConfig{TargetGroupID: 7, Revision: 3, Entries: []UnifiedGatewayRoutePricingEntry{manual, fallback}}
+	got, counts := mergeWokeyPriceCardsForAccounts(cfg, []int64{42}, map[int64]Account{42: account}, candidates, unsupported, catalog, catalog.Hash, fx)
+	require.Zero(t, counts.Conflict)
+	aliases := map[string][]UnifiedGatewayRoutePricingEntry{}
+	for _, e := range got {
+		aliases[e.Model] = append(aliases[e.Model], e)
+	}
+	require.Len(t, aliases["public-image"], 1)
+	require.Equal(t, UnifiedGatewayWokeySource, aliases["public-image"][0].Source)
+	require.Equal(t, original[0].SourceSKUs, aliases["public-image"][0].SourceSKUs)
+	require.Equal(t, original[0].UnitPrice, aliases["public-image"][0].UnitPrice)
+	require.Equal(t, []UnifiedGatewayRoutePricingEntry{fallback}, aliases["unquoted-image"])
+	_, err := buildUnifiedGatewayRoutePricingSnapshot(UnifiedGatewayRoutePricingConfig{TargetGroupID: 7, Revision: 4, Entries: got})
+	require.NoError(t, err)
 }
