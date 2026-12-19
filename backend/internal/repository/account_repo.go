@@ -1501,7 +1501,7 @@ func (r *accountRepository) BatchUpdateLastUsed(ctx context.Context, updates map
 
 func (r *accountRepository) SetError(ctx context.Context, id int64, errorMsg string) error {
 	_, err := r.client.Account.Update().
-		Where(dbaccount.IDEQ(id)).
+		Where(dbaccount.IDEQ(id), dbaccount.StatusIn(service.StatusActive, service.StatusError)).
 		SetStatus(service.StatusError).
 		SetErrorMessage(errorMsg).
 		SetSchedulable(false).
@@ -1887,7 +1887,7 @@ func (r *accountRepository) syncSchedulerAccountSnapshots(ctx context.Context, a
 
 func (r *accountRepository) ClearError(ctx context.Context, id int64) error {
 	_, err := r.client.Account.Update().
-		Where(dbaccount.IDEQ(id)).
+		Where(dbaccount.IDEQ(id), dbaccount.StatusEQ(service.StatusError)).
 		SetStatus(service.StatusActive).
 		SetErrorMessage("").
 		Save(ctx)

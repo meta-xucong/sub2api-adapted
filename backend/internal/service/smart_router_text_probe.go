@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	smartRouterTextProbeInterval          = 10 * time.Minute
+	smartRouterTextProbeInterval          = 20 * time.Minute
 	smartRouterTextProbeWorkers           = 8
 	smartRouterTextProbeConfirmationAfter = 20 * time.Second
 	smartRouterTextProbeShortLimit        = 30 * time.Second
