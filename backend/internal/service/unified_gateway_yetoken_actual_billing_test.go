@@ -149,3 +149,42 @@ func TestYeTokenActualBillingQuotaIncludesSearchFeeOnce(t *testing.T) {
 	require.InDelta(t, 0.014, cost.ActualCost, 1e-12)
 	require.Equal(t, 0.05, cost.TotalCost)
 }
+
+func TestYeTokenGuomoUsesMatchedAliasAndExactReceipt(t *testing.T) {
+	const requested = "deepseek-flash"
+	const upstream = "deepseek-v4.1-flash"
+	a := yeTokenAccountForTest()
+	a.ID = 25
+	a.Platform = PlatformOpenAI
+	a.Credentials["model_mapping"] = map[string]any{requested: upstream}
+	decision := wokeyRouteDecisionForTest(16, a.ID, requested, "manual", 0.15)
+	input, output, cache := 2.0, 8.0, 0.04
+	decision.Entries[0].TokenBasePrice = &UnifiedGatewayTokenBasePrice{
+		InputPerMillion: &input, OutputPerMillion: &output, CacheReadPerMillion: &cache,
+	}
+	ctx := WithUnifiedGatewayRoutePricingDecision(context.Background(), decision)
+	require.Equal(t, requested, unifiedGatewayYeTokenRouteBillingModel(ctx, a, upstream))
+	require.Equal(t, "unrelated-model", unifiedGatewayYeTokenRouteBillingModel(ctx, a, "unrelated-model"))
+	require.Equal(t, upstream, unifiedGatewayYeTokenRouteBillingModel(context.Background(), a, upstream))
+	other := *a
+	other.ID = 27
+	require.Equal(t, upstream, unifiedGatewayYeTokenRouteBillingModel(ctx, &other, upstream))
+
+	key := &APIKey{GroupID: routePricingInt64Ptr(16)}
+	cost := &CostBreakdown{TotalCost: 0.000011703, ActualCost: 0.0000146288}
+	ApplyUnifiedGatewayRoutePricingWithTokenUsage(ctx, key, a.ID, requested, "", "", nil, 0, 0, "", 0, cost, 1.25, 1.25,
+		UnifiedGatewayRouteTokenUsage{Tokens: UsageTokens{InputTokens: 34, OutputTokens: 11, CacheReadTokens: 1}, RateMultiplier: 1.25, Eligible: true})
+	require.InDelta(t, 0.0000292575, cost.ActualCost, 1e-12)
+
+	h := http.Header{"X-Oneapi-Request-Id": []string{"real-upstream-id"}}
+	lookup := &wokeyActualBillingLookupStub{err: context.DeadlineExceeded}
+	applyUnifiedGatewayYeTokenActualBillingCost(ctx, lookup, "local", h, key, a, requested, cost, true, 1.25)
+	require.InDelta(t, 0.0000292575, cost.ActualCost, 1e-12)
+
+	lookup.err = nil
+	lookup.amount = decimal.RequireFromString("0.000024")
+	applyUnifiedGatewayYeTokenActualBillingCost(ctx, lookup, "local", h, key, a, requested, cost, true, 1.25)
+	require.Equal(t, "real-upstream-id", lookup.requestID)
+	require.InDelta(t, 0.00003000, cost.ActualCost, 1e-12)
+	require.Equal(t, 0.000011703, cost.TotalCost)
+}

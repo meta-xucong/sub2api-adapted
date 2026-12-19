@@ -349,12 +349,13 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 			effectiveBillingModel = standardBillingModel
 		}
 	}
-	routeTokenPricingEligible := openAIUnifiedGatewayRouteTokenPricingEligible(ctx, result, cost, apiKey, pricingAt, account.ID, effectiveBillingModel)
+	routeBillingModel := unifiedGatewayYeTokenRouteBillingModel(ctx, account, effectiveBillingModel)
+	routeTokenPricingEligible := openAIUnifiedGatewayRouteTokenPricingEligible(ctx, result, cost, apiKey, pricingAt, account.ID, routeBillingModel)
 	cost = ApplyUnifiedGatewayRoutePricingWithTokenUsage(
 		ctx,
 		apiKey,
 		account.ID,
-		effectiveBillingModel,
+		routeBillingModel,
 		result.ImageSize,
 		result.ImageQuality,
 		result.ImageSizeBreakdown,
@@ -376,7 +377,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		ctx, s.wokeyActualBillingLookup, result.RequestID, result.UpstreamHeaders, apiKey, account, effectiveBillingModel, cost, routeTokenPricingEligible, baseMultiplier,
 	)
 	applyUnifiedGatewayYeTokenActualBillingCost(
-		ctx, s.yeTokenActualBillingLookup, result.RequestID, result.UpstreamHeaders, apiKey, account, effectiveBillingModel, cost, routeTokenPricingEligible, baseMultiplier,
+		ctx, s.yeTokenActualBillingLookup, result.RequestID, result.UpstreamHeaders, apiKey, account, routeBillingModel, cost, routeTokenPricingEligible, baseMultiplier,
 	)
 
 	// Determine billing type

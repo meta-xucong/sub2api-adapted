@@ -108,13 +108,31 @@ func readYeTokenActualAmount(body io.Reader, requestID string) (decimal.Decimal,
 	return decimal.Zero, errors.New("yetoken_actual_record_not_visible")
 }
 
+// Use the selected account's verified alias for route pricing only; keep
+// the resolved upstream model for native costs and usage reporting.
+func unifiedGatewayYeTokenRouteBillingModel(ctx context.Context, account *Account, billingModel string) string {
+	if !isYeTokenAPIKeyAccount(account) {
+		return billingModel
+	}
+	decision, ok := UnifiedGatewayRoutePricingDecisionFromContext(ctx)
+	if !ok || !decision.Allowed || decision.Kind != UnifiedGatewayRoutePricingToken || decision.Model == billingModel {
+		return billingModel
+	}
+	if mapped, exists := account.GetModelMapping()[decision.Model]; exists && mapped == billingModel {
+		for _, entry := range decision.Entries {
+			if entry.AccountID == account.ID && entry.Model == decision.Model && entry.Kind == UnifiedGatewayRoutePricingToken {
+				return decision.Model
+			}
+		}
+	}
+	return billingModel
+}
+
 func applyUnifiedGatewayYeTokenActualBillingCost(ctx context.Context, lookup unifiedGatewayYeTokenActualBillingLookup, requestID string, headers http.Header, apiKey *APIKey, account *Account, billingModel string, cost *CostBreakdown, tokenPricingEligible bool, groupMultiplier float64) {
 	if lookup == nil || cost == nil || !tokenPricingEligible || !isYeTokenAPIKeyAccount(account) {
 		return
 	}
-	if !strings.HasPrefix(billingModel, "gpt-") && !strings.HasPrefix(billingModel, "claude-sonnet-") {
-		return
-	}
+	legacyReceiptScope := strings.HasPrefix(billingModel, "gpt-") || strings.HasPrefix(billingModel, "claude-sonnet-")
 	decision, ok := UnifiedGatewayRoutePricingDecisionFromContext(ctx)
 	if !ok || !decision.Allowed || decision.Kind != UnifiedGatewayRoutePricingToken || apiKey == nil || apiKey.GroupID == nil ||
 		*apiKey.GroupID != decision.GroupID || decision.Model != billingModel {
@@ -122,7 +140,8 @@ func applyUnifiedGatewayYeTokenActualBillingCost(ctx context.Context, lookup uni
 	}
 	matched := false
 	for _, entry := range decision.Entries {
-		if entry.AccountID == account.ID && entry.Model == billingModel && entry.Kind == UnifiedGatewayRoutePricingToken {
+		if entry.AccountID == account.ID && entry.Model == billingModel && entry.Kind == UnifiedGatewayRoutePricingToken &&
+			(legacyReceiptScope || (account.Platform == PlatformOpenAI && entry.TokenBasePrice != nil)) {
 			matched = true
 			break
 		}
