@@ -1115,6 +1115,9 @@ func prepareGrokMediaBody(endpoint GrokMediaEndpoint, body []byte, contentType s
 	}
 
 	info := ParseGrokMediaRequest(contentType, body)
+	if count := len(info.Uploads) + len(info.InputImageURLs); wokeyEdit && count > grokMediaMaxEditSourceImages {
+		return nil, "", wokeyGrokEditLimitError(count)
+	}
 	// The native parser collects files and URLs separately, losing their
 	// interleaving. Do not silently change the order of Wokey references.
 	if wokeyEdit && len(info.Uploads) > 0 && len(info.InputImageURLs) > 0 {
@@ -1153,10 +1156,7 @@ func prepareGrokMediaBody(endpoint GrokMediaEndpoint, body []byte, contentType s
 		}
 		images = append(images, grokMediaImageObject(dataURL))
 	}
-	if wokeyEdit && len(images) > wokeyMaxEditImages {
-		return nil, "", wokeyGrokImageEditInputErrorf("Wokey Grok image edits support at most %d reference images", wokeyMaxEditImages)
-	}
-	if !wokeyEdit && len(images) > grokMediaMaxEditSourceImages {
+	if len(images) > grokMediaMaxEditSourceImages {
 		return nil, "", fmt.Errorf("a maximum of %d source images is supported for image edits", grokMediaMaxEditSourceImages)
 	}
 	if len(images) > 0 {

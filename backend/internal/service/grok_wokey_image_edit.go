@@ -21,9 +21,7 @@ import (
 )
 
 const (
-	wokeyMaxEditImages             = 8
 	wokeyMaxEditImageBytes         = 10 << 20
-	wokeyMaxEditTotalBytes         = 40 << 20
 	wokeyGrokImageEditMaxDimension = 8192
 	wokeyGrokImageEditMaxPixels    = 16 * 1024 * 1024
 )
@@ -85,15 +83,10 @@ func prepareWokeyGrokImageEditBody(body []byte) ([]byte, string, error) {
 		}
 	}
 
-	total := 0
 	for index, imageURL := range imageURLs {
 		imageData, imageContentType, err := decodeWokeyGrokImageEditDataURL(imageURL)
 		if err != nil {
 			return nil, "", err
-		}
-		total += len(imageData)
-		if total > wokeyMaxEditTotalBytes {
-			return nil, "", wokeyGrokImageEditInputErrorf("Wokey Grok reference images exceed %d MiB combined", wokeyMaxEditTotalBytes>>20)
 		}
 		filename := wokeyGrokImageEditFilename(imageContentType)
 		if len(imageURLs) > 1 {
@@ -181,6 +174,12 @@ func validateWokeyGrokImageEditJSON(body []byte) error {
 	return nil
 }
 
+// The Grok edit endpoint has a lower input limit than the general Wokey
+// Images API. Reject before forwarding, without merging or dropping inputs.
+func wokeyGrokEditLimitError(count int) error {
+	return wokeyGrokImageEditInputErrorf("Grok Image 最多支持 %d 张参考图，本次收到 %d 张。请减少参考图，或改用 Image-2（gpt-image-2.5）。", grokMediaMaxEditSourceImages, count)
+}
+
 func wokeyGrokImageEditSourceURLs(body []byte) ([]string, error) {
 	image := gjson.GetBytes(body, "image")
 	images := gjson.GetBytes(body, "images")
@@ -200,8 +199,11 @@ func wokeyGrokImageEditSourceURLs(body []byte) ([]string, error) {
 	if image.Exists() {
 		sources = image.Array() // gjson wraps a scalar or an object as a single element.
 	}
-	if len(sources) == 0 || len(sources) > wokeyMaxEditImages {
-		return nil, wokeyGrokImageEditInputErrorf("Wokey Grok image edit requires 1 to %d reference images", wokeyMaxEditImages)
+	if len(sources) > grokMediaMaxEditSourceImages {
+		return nil, wokeyGrokEditLimitError(len(sources))
+	}
+	if len(sources) == 0 {
+		return nil, wokeyGrokImageEditInputErrorf("Wokey Grok image edit requires at least one reference image")
 	}
 	urls := make([]string, 0, len(sources))
 	for i, source := range sources {
