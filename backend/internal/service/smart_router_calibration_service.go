@@ -29,6 +29,9 @@ import (
 const (
 	smartRouterCalibrationModel     = "gpt-image-2"
 	smartRouterCalibrationTextModel = "gpt-5.5"
+	// A red circle on a white 64×64 canvas, shared by both edit transports.
+	smartRouterEditPNG    = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAA0UlEQVR42u2ZSxaEMAgEDY/7Xzmzn3ExhibIS7H003YBxsSMOefVOexqHgAAAAAAAAAAAAAAAFAXniU8xs3BhLWH7/D9e1ZH4pus316swLAC98G7xBUImgiXwirdK3RO/g6o0h9Ts1e4D2ie2UIZ6V9VZjLXDyCvf5b0aSEAAACgG0D2ntpDfVqoJUBeFz1XPraFMoqwpGmbnydXO3wUUhUhoOOaZy8vEsIpsMoUKgro4rfwz1K88e/0l7Ou+wPb5nwMowAAAAAAAAAAAAAA1McHAtExi/P+c3QAAAAASUVORK5CYII="
+	smartRouterEditPrompt = "Keep the image unchanged except make the red circle blue. No text."
 )
 
 type smartRouterCalibrationProbeGateway interface {
@@ -1058,7 +1061,7 @@ func (s *OpenAIGatewayService) RunSmartRouterImageCalibrationProbeForModel(ctx c
 	if s == nil || account == nil {
 		return 0, 0, errors.New("smart router image calibration account is required")
 	}
-	body, contentType, endpoint, err := smartRouterCalibrationRequestForModel(capability, model)
+	body, contentType, endpoint, err := smartRouterCalibrationRequestForModel(account.ID, capability, model)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -1257,10 +1260,10 @@ func buildSmartRouterCompactProbeExtraUpdates(result SmartRouterCalibrationResul
 }
 
 func smartRouterCalibrationRequest(capability smartrouter.Capability) ([]byte, string, string, error) {
-	return smartRouterCalibrationRequestForModel(capability, smartRouterCalibrationModel)
+	return smartRouterCalibrationRequestForModel(0, capability, smartRouterCalibrationModel)
 }
 
-func smartRouterCalibrationRequestForModel(capability smartrouter.Capability, model string) ([]byte, string, string, error) {
+func smartRouterCalibrationRequestForModel(accountID int64, capability smartrouter.Capability, model string) ([]byte, string, string, error) {
 	model = strings.TrimSpace(model)
 	if model == "" {
 		model = smartRouterCalibrationModel
@@ -1276,7 +1279,15 @@ func smartRouterCalibrationRequestForModel(capability smartrouter.Capability, mo
 	if capability != smartrouter.CapabilityImageEdit {
 		return nil, "", "", fmt.Errorf("unsupported smart router calibration capability: %s", capability)
 	}
-	fixture, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL+XQAAAABJRU5ErkJggg==")
+	if accountID == 40 {
+		// The RenderBridge edit facade consumes the JSON produced by the Responses bridge.
+		body, err := json.Marshal(map[string]any{
+			"model": model, "prompt": smartRouterEditPrompt, "n": 1, "response_format": "b64_json",
+			"images": []map[string]string{{"image_url": "data:image/png;base64," + smartRouterEditPNG}},
+		})
+		return body, "application/json", openAIImagesEditsEndpoint, err
+	}
+	fixture, err := base64.StdEncoding.DecodeString(smartRouterEditPNG)
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -1285,7 +1296,7 @@ func smartRouterCalibrationRequestForModel(capability smartrouter.Capability, mo
 	if err := writer.WriteField("model", model); err != nil {
 		return nil, "", "", err
 	}
-	if err := writer.WriteField("prompt", "Keep the image unchanged except make the red circle blue. No text."); err != nil {
+	if err := writer.WriteField("prompt", smartRouterEditPrompt); err != nil {
 		return nil, "", "", err
 	}
 	if err := writer.WriteField("n", "1"); err != nil {

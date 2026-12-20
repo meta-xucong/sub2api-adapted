@@ -1,9 +1,13 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"image/color"
+	"image/png"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -222,6 +226,95 @@ func TestSmartRouterCalibrationEditRequestContainsTinyImageFixture(t *testing.T)
 	require.Equal(t, "smart-router-probe.png", form.File["image"][0].Filename)
 }
 
+func TestSmartRouterCalibrationImageProbeWire(t *testing.T) {
+	for _, tc := range []struct {
+		label      string
+		id         int64
+		base       string
+		capability smartrouter.Capability
+	}{
+		{"renderbridge-edit", 40, "https://404token.xyz/renderbridge-pool/v1", smartrouter.CapabilityImageEdit},
+		{"renderbridge-generate", 40, "https://404token.xyz/renderbridge-pool/v1", smartrouter.CapabilityImageGeneration},
+		{"wokey-edit", 27, "https://api.wokey.ai/v1", smartrouter.CapabilityImageEdit},
+		{"yetoken-edit", 18, "https://yetoken.vip/v1", smartrouter.CapabilityImageEdit},
+		{"yetoken-superres-edit", 19, "https://yetoken.vip/v1", smartrouter.CapabilityImageEdit},
+		{"liuhe-edit", 10, "https://liuhe.cloud/v1", smartrouter.CapabilityImageEdit},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			mock := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK,
+				Header: http.Header{"Content-Type": []string{"application/json"}},
+				Body:   io.NopCloser(strings.NewReader(`{"data":[{"b64_json":"` + smartRouterEditPNG + `"}]}`))}}
+			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: mock}
+			acct := &Account{ID: tc.id, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+				Credentials: map[string]any{"api_key": "local-fixture", "base_url": tc.base}}
+			model := "gpt-image-2"
+			if tc.id == 27 {
+				model = "gpt-image-2.5"
+				acct.Credentials["model_mapping"] = map[string]any{model: "gpt-image-2.6"}
+			}
+			status, _, err := svc.RunSmartRouterImageCalibrationProbeForModel(context.Background(), acct, tc.capability, model)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, status)
+			require.Len(t, mock.requests, 1)
+			require.NotNil(t, mock.lastReq)
+			require.Equal(t, http.MethodPost, mock.lastReq.Method)
+			ctype, params, err := mime.ParseMediaType(mock.lastReq.Header.Get("Content-Type"))
+			require.NoError(t, err)
+			if tc.capability == smartrouter.CapabilityImageGeneration {
+				require.Equal(t, tc.base+"/images/generations", mock.lastReq.URL.String())
+				require.Equal(t, "application/json", ctype)
+				require.JSONEq(t, `{"model":"gpt-image-2","prompt":"A single small red circle on a plain white background. No text.","n":1}`, string(mock.lastBody))
+				return
+			}
+			require.Equal(t, tc.base+"/images/edits", mock.lastReq.URL.String())
+			var raw []byte
+			if tc.id == 40 {
+				require.Equal(t, "application/json", ctype)
+				usbEnvelope, err := json.Marshal(map[string]any{"model": "gpt-image-2", "tools": []any{map[string]string{"type": "image_generation"}}, "input": []any{map[string]any{"role": "user", "content": []any{
+					map[string]string{"type": "input_text", "text": smartRouterEditPrompt},
+					map[string]string{"type": "input_image", "image_url": "data:image/png;base64," + smartRouterEditPNG},
+				}}}})
+				require.NoError(t, err)
+				usbBody, _, err := BuildOpenAIResponsesImageBridgeRequest(usbEnvelope)
+				require.NoError(t, err)
+				require.JSONEq(t, string(usbBody), string(mock.lastBody))
+				url := gjson.GetBytes(mock.lastBody, "images.0.image_url").String()
+				data, ok := strings.CutPrefix(url, "data:image/png;base64,")
+				require.True(t, ok)
+				raw, err = base64.StdEncoding.DecodeString(data)
+				require.NoError(t, err)
+			} else {
+				require.Equal(t, "multipart/form-data", ctype)
+				form, err := multipart.NewReader(bytes.NewReader(mock.lastBody), params["boundary"]).ReadForm(128 * 1024)
+				require.NoError(t, err)
+				defer form.RemoveAll()
+				wantModel := "gpt-image-2"
+				if tc.id == 27 {
+					wantModel = "gpt-image-2.6"
+				}
+				require.Equal(t, map[string][]string{"model": {wantModel}, "n": {"1"}, "prompt": {smartRouterEditPrompt}}, form.Value)
+				require.Len(t, form.File, 1)
+				require.Len(t, form.File["image"], 1)
+				file := form.File["image"][0]
+				require.Equal(t, "smart-router-probe.png", file.Filename)
+				require.Equal(t, "image/png", file.Header.Get("Content-Type"))
+				input, err := file.Open()
+				require.NoError(t, err)
+				defer input.Close()
+				raw, err = io.ReadAll(input)
+				require.NoError(t, err)
+			}
+			require.Equal(t, smartRouterEditPNG, base64.StdEncoding.EncodeToString(raw))
+			img, err := png.Decode(bytes.NewReader(raw))
+			require.NoError(t, err)
+			require.Equal(t, 64, img.Bounds().Dx())
+			require.Equal(t, 64, img.Bounds().Dy())
+			require.Equal(t, color.RGBA{R: 255, A: 255}, color.RGBAModel.Convert(img.At(32, 32)))
+			require.Equal(t, color.RGBA{R: 255, G: 255, B: 255, A: 255}, color.RGBAModel.Convert(img.At(0, 0)))
+		})
+	}
+}
+
 func TestSmartRouterCalibrationRequestsUsePlannedImageModel(t *testing.T) {
 	for _, capability := range []smartrouter.Capability{smartrouter.CapabilityImageGeneration, smartrouter.CapabilityImageEdit} {
 		for _, tc := range []struct {
@@ -234,7 +327,7 @@ func TestSmartRouterCalibrationRequestsUsePlannedImageModel(t *testing.T) {
 			{name: "default model", want: smartRouterCalibrationModel},
 		} {
 			t.Run(string(capability)+"/"+tc.name, func(t *testing.T) {
-				body, contentType, endpoint, err := smartRouterCalibrationRequestForModel(capability, tc.model)
+				body, contentType, endpoint, err := smartRouterCalibrationRequestForModel(0, capability, tc.model)
 				require.NoError(t, err)
 				if capability == smartrouter.CapabilityImageGeneration {
 					require.Equal(t, openAIImagesGenerationsEndpoint, endpoint)
