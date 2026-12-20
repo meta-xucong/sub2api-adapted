@@ -21,6 +21,9 @@ import (
 )
 
 const (
+	wokeyMaxEditImages             = 8
+	wokeyMaxEditImageBytes         = 10 << 20
+	wokeyMaxEditTotalBytes         = 40 << 20
 	wokeyGrokImageEditMaxDimension = 8192
 	wokeyGrokImageEditMaxPixels    = 16 * 1024 * 1024
 )
@@ -59,11 +62,7 @@ func prepareWokeyGrokImageEditBody(body []byte) ([]byte, string, error) {
 		return nil, "", err
 	}
 
-	imageURL, err := wokeyGrokImageEditSourceURL(body)
-	if err != nil {
-		return nil, "", err
-	}
-	imageData, imageContentType, err := decodeWokeyGrokImageEditDataURL(imageURL)
+	imageURLs, err := wokeyGrokImageEditSourceURLs(body)
 	if err != nil {
 		return nil, "", err
 	}
@@ -86,19 +85,33 @@ func prepareWokeyGrokImageEditBody(body []byte) ([]byte, string, error) {
 		}
 	}
 
-	filename := wokeyGrokImageEditFilename(imageContentType)
-	header := make(textproto.MIMEHeader)
-	header.Set("Content-Disposition", mime.FormatMediaType("form-data", map[string]string{
-		"name":     "image",
-		"filename": filename,
-	}))
-	header.Set("Content-Type", imageContentType)
-	part, err := writer.CreatePart(header)
-	if err != nil {
-		return nil, "", fmt.Errorf("create Wokey Grok image edit file part: %w", err)
-	}
-	if _, err := part.Write(imageData); err != nil {
-		return nil, "", fmt.Errorf("write Wokey Grok image edit file part: %w", err)
+	total := 0
+	for index, imageURL := range imageURLs {
+		imageData, imageContentType, err := decodeWokeyGrokImageEditDataURL(imageURL)
+		if err != nil {
+			return nil, "", err
+		}
+		total += len(imageData)
+		if total > wokeyMaxEditTotalBytes {
+			return nil, "", wokeyGrokImageEditInputErrorf("Wokey Grok reference images exceed %d MiB combined", wokeyMaxEditTotalBytes>>20)
+		}
+		filename := wokeyGrokImageEditFilename(imageContentType)
+		if len(imageURLs) > 1 {
+			filename = fmt.Sprintf("%d-%s", index+1, filename)
+		}
+		header := make(textproto.MIMEHeader)
+		header.Set("Content-Disposition", mime.FormatMediaType("form-data", map[string]string{
+			"name":     "image",
+			"filename": filename,
+		}))
+		header.Set("Content-Type", imageContentType)
+		part, err := writer.CreatePart(header)
+		if err != nil {
+			return nil, "", fmt.Errorf("create Wokey Grok image edit file part: %w", err)
+		}
+		if _, err := part.Write(imageData); err != nil {
+			return nil, "", fmt.Errorf("write Wokey Grok image edit file part: %w", err)
+		}
 	}
 	if err := writer.Close(); err != nil {
 		return nil, "", fmt.Errorf("finish Wokey Grok image edit multipart body: %w", err)
@@ -168,43 +181,37 @@ func validateWokeyGrokImageEditJSON(body []byte) error {
 	return nil
 }
 
-func wokeyGrokImageEditSourceURL(body []byte) (string, error) {
+func wokeyGrokImageEditSourceURLs(body []byte) ([]string, error) {
 	image := gjson.GetBytes(body, "image")
 	images := gjson.GetBytes(body, "images")
 	if image.Exists() && images.Exists() {
-		return "", wokeyGrokImageEditInputErrorf("Wokey Grok image edit accepts one image field; image and images cannot both be set")
+		return nil, wokeyGrokImageEditInputErrorf("Wokey Grok image edit: image and images cannot both be set")
 	}
 	if gjson.GetBytes(body, "mask").Exists() {
-		return "", wokeyGrokImageEditInputErrorf("Wokey Grok image edit does not support mask inputs")
+		return nil, wokeyGrokImageEditInputErrorf("Wokey Grok image edit does not support mask inputs")
 	}
 	if gjson.GetBytes(body, "reference_images").Exists() {
-		return "", wokeyGrokImageEditInputErrorf("Wokey Grok image edit does not support reference_images")
+		return nil, wokeyGrokImageEditInputErrorf("Wokey Grok image edit does not support reference_images")
 	}
-
-	var source gjson.Result
-	switch {
-	case image.Exists():
-		if image.IsArray() {
-			return "", wokeyGrokImageEditInputErrorf("Wokey Grok image edit accepts one image, not an image array")
+	if images.Exists() && !images.IsArray() {
+		return nil, wokeyGrokImageEditInputErrorf("Wokey Grok images must be an array")
+	}
+	sources := images.Array()
+	if image.Exists() {
+		sources = image.Array() // gjson wraps a scalar or an object as a single element.
+	}
+	if len(sources) == 0 || len(sources) > wokeyMaxEditImages {
+		return nil, wokeyGrokImageEditInputErrorf("Wokey Grok image edit requires 1 to %d reference images", wokeyMaxEditImages)
+	}
+	urls := make([]string, 0, len(sources))
+	for i, source := range sources {
+		url := strings.TrimSpace(extractGrokMediaImageURL(source))
+		if len(url) < len("data:") || !strings.EqualFold(url[:len("data:")], "data:") {
+			return nil, wokeyGrokImageEditInputErrorf("Wokey Grok reference %d requires a base64 image Data URL; remote image URLs are not supported", i+1)
 		}
-		source = image
-	case images.Exists():
-		if !images.IsArray() || len(images.Array()) != 1 {
-			return "", wokeyGrokImageEditInputErrorf("Wokey Grok image edit accepts exactly one image in images")
-		}
-		source = images.Array()[0]
-	default:
-		return "", wokeyGrokImageEditInputErrorf("Wokey Grok image edit requires one image Data URL")
+		urls = append(urls, url)
 	}
-
-	imageURL := strings.TrimSpace(extractGrokMediaImageURL(source))
-	if imageURL == "" {
-		return "", wokeyGrokImageEditInputErrorf("Wokey Grok image edit requires one image Data URL")
-	}
-	if !strings.HasPrefix(strings.ToLower(imageURL), "data:") {
-		return "", wokeyGrokImageEditInputErrorf("Wokey Grok image edit requires a base64 image Data URL; remote image URLs are not supported")
-	}
-	return imageURL, nil
+	return urls, nil
 }
 
 func decodeWokeyGrokImageEditDataURL(raw string) ([]byte, string, error) {
@@ -238,6 +245,9 @@ func decodeWokeyGrokImageEditDataURL(raw string) ([]byte, string, error) {
 		return nil, "", wokeyGrokImageEditInputErrorf("Wokey Grok image edit image must be smaller than %d MiB", openAIImageMaxUploadPartSize>>20)
 	}
 	actualType := sniffWokeyGrokImageEditContentType(imageData)
+	if len(imageData) > wokeyMaxEditImageBytes {
+		return nil, "", wokeyGrokImageEditInputErrorf("Wokey Grok reference image exceeds %d MiB", wokeyMaxEditImageBytes>>20)
+	}
 	if actualType == "" || actualType != declaredType {
 		return nil, "", wokeyGrokImageEditInputErrorf("Wokey Grok image edit image MIME type does not match its image data")
 	}

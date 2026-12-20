@@ -670,6 +670,24 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 	}
 	upstreamParsed := *parsed
 	upstreamParsed.Model = upstreamModel
+	// Wokey's JSON edit API uses a scalar for one reference and an array for several.
+	if account.ID == 27 && isWokeyAPIKeyAccount(account) && parsed.IsEdits() && !parsed.Multipart {
+		references := parsed.InputImageURLs
+		if len(references) == 0 {
+			return nil, fmt.Errorf("Wokey image edit requires a reference image")
+		}
+		var image any = references
+		if len(references) == 1 {
+			image = references[0]
+		}
+		forwardBody, err = sjson.DeleteBytes(forwardBody, "images")
+		if err == nil {
+			forwardBody, err = sjson.SetBytes(forwardBody, "image", image)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("encode Wokey image edit: %w", err)
+		}
+	}
 	aiaiAsync := false
 	if adaptedBody, adaptedContentType, adaptedEndpoint, adapted, async, adaptErr := adaptAIAIImagesEditToGeneration(account, &upstreamParsed); adaptErr != nil {
 		return nil, adaptErr

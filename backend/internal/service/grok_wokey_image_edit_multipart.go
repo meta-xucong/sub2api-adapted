@@ -39,11 +39,17 @@ func wokeyGrokImageEditMultipartScalarFields(body []byte, contentType string) (m
 		if readErr != nil || len(data) > openAIImageMaxUploadPartSize {
 			return nil, wokeyGrokImageEditInputErrorf("image edit multipart field %q is unreadable or too large", name)
 		}
-		if part.FileName() != "" {
+		if strings.TrimSpace(part.FileName()) != "" {
 			if !isImage && name != "mask" {
 				return nil, wokeyGrokImageEditInputErrorf("unsupported image edit file field %q", name)
 			}
 			continue
+		}
+		if strings.HasPrefix(name, "image[") {
+			return nil, wokeyGrokImageEditInputErrorf("indexed image fields require file uploads")
+		}
+		if (name == "image" || name == "image_url") && len(bytes.TrimSpace(data)) == 0 {
+			return nil, wokeyGrokImageEditInputErrorf("empty image reference")
 		}
 		if isImage || name == "image_url" || name == "mask_image_url" {
 			continue // converted to canonical image objects by the caller
@@ -52,7 +58,7 @@ func wokeyGrokImageEditMultipartScalarFields(body []byte, contentType string) (m
 			// The request-side multipart parser does not include structured
 			// images in moderation. Do not add a new image source after that
 			// audit; callers can use the existing image file or JSON route.
-			return nil, wokeyGrokImageEditInputErrorf("Wokey Grok image edit multipart does not support images; use one image file or a JSON request")
+			return nil, wokeyGrokImageEditInputErrorf("Wokey Grok image edit multipart does not support images; repeat the image file field or use JSON")
 		}
 		if !isWokeyGrokImageEditFieldName(name) {
 			return nil, wokeyGrokImageEditInputErrorf("unsupported image edit multipart field %q", name)
@@ -92,13 +98,13 @@ func prepareGrokMediaForwardBodyForAccount(account *Account, endpoint GrokMediaE
 		if err := validateWokeyGrokImageEditJSON(body); err != nil {
 			return nil, "", err
 		}
-		return prepareGrokMediaForwardBody(endpoint, body, contentType)
+		return prepareGrokMediaBody(endpoint, body, contentType, true)
 	}
 	fields, err := wokeyGrokImageEditMultipartScalarFields(body, contentType)
 	if err != nil {
 		return nil, "", err
 	}
-	prepared, preparedContentType, err := prepareGrokMediaForwardBody(endpoint, body, contentType)
+	prepared, preparedContentType, err := prepareGrokMediaBody(endpoint, body, contentType, true)
 	if err != nil {
 		return nil, "", err
 	}

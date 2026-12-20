@@ -54,5 +54,5 @@ func TestWokeyMultipartImagesRejectedBeforeUpstreamWith400(t *testing.T) {
 	require.True(t, h.writeGrokMediaInputValidationError(c, err, writerSize))
 	require.Equal(t, http.StatusBadRequest, recorder.Code)
 	require.Contains(t, recorder.Body.String(), "invalid_request_error")
-	require.Contains(t, recorder.Body.String(), "use one image file or a JSON request")
+	require.Contains(t, recorder.Body.String(), "repeat the image file field or use JSON")
 }

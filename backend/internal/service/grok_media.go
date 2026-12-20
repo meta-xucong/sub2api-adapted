@@ -1098,11 +1098,15 @@ func isGrokCLIProxyTarget(rawURL string) bool {
 }
 
 func prepareGrokMediaForwardBody(endpoint GrokMediaEndpoint, body []byte, contentType string) ([]byte, string, error) {
+	return prepareGrokMediaBody(endpoint, body, contentType, false)
+}
+
+func prepareGrokMediaBody(endpoint GrokMediaEndpoint, body []byte, contentType string, wokeyEdit bool) ([]byte, string, error) {
 	if endpoint != GrokMediaEndpointImagesEdits {
 		return body, contentType, nil
 	}
 	if gjson.ValidBytes(body) {
-		out, err := normalizeGrokMediaJSONImageRefs(body)
+		out, err := normalizeGrokMediaJSONImageRefs(body, wokeyEdit)
 		return out, contentType, err
 	}
 	mediaType, _, err := mime.ParseMediaType(strings.TrimSpace(contentType))
@@ -1111,6 +1115,11 @@ func prepareGrokMediaForwardBody(endpoint GrokMediaEndpoint, body []byte, conten
 	}
 
 	info := ParseGrokMediaRequest(contentType, body)
+	// The native parser collects files and URLs separately, losing their
+	// interleaving. Do not silently change the order of Wokey references.
+	if wokeyEdit && len(info.Uploads) > 0 && len(info.InputImageURLs) > 0 {
+		return nil, "", wokeyGrokImageEditInputErrorf("Wokey Grok image edit cannot mix files and Data URL fields")
+	}
 	payload := make(map[string]any)
 	if info.Model != "" {
 		payload["model"] = info.Model
@@ -1144,11 +1153,17 @@ func prepareGrokMediaForwardBody(endpoint GrokMediaEndpoint, body []byte, conten
 		}
 		images = append(images, grokMediaImageObject(dataURL))
 	}
-	if len(images) > grokMediaMaxEditSourceImages {
+	if wokeyEdit && len(images) > wokeyMaxEditImages {
+		return nil, "", wokeyGrokImageEditInputErrorf("Wokey Grok image edits support at most %d reference images", wokeyMaxEditImages)
+	}
+	if !wokeyEdit && len(images) > grokMediaMaxEditSourceImages {
 		return nil, "", fmt.Errorf("a maximum of %d source images is supported for image edits", grokMediaMaxEditSourceImages)
 	}
 	if len(images) > 0 {
-		payload["image"] = images[0]
+		// Native Grok uses both fields. Wokey requires a single source of truth.
+		if !wokeyEdit || len(images) == 1 {
+			payload["image"] = images[0]
+		}
 		if len(images) > 1 {
 			payload["images"] = images
 		}
@@ -1173,9 +1188,12 @@ func prepareGrokMediaForwardBody(endpoint GrokMediaEndpoint, body []byte, conten
 	return out, "application/json", nil
 }
 
-func normalizeGrokMediaJSONImageRefs(body []byte) ([]byte, error) {
-	info := ParseGrokMediaRequest("application/json", body)
-	if len(info.InputImageURLs) > grokMediaMaxEditSourceImages {
+func normalizeGrokMediaJSONImageRefs(body []byte, wokeyEdit bool) ([]byte, error) {
+	if wokeyEdit {
+		if _, err := wokeyGrokImageEditSourceURLs(body); err != nil {
+			return nil, err
+		}
+	} else if len(ParseGrokMediaRequest("application/json", body).InputImageURLs) > grokMediaMaxEditSourceImages {
 		return nil, fmt.Errorf("a maximum of %d source images is supported for image edits", grokMediaMaxEditSourceImages)
 	}
 	out := body

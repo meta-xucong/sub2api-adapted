@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"hash/crc32"
 	"image"
@@ -142,6 +143,145 @@ func TestPrepareWokeyGrokImageEditBodyAcceptsSingleImagesEntryAndScalars(t *test
 	require.Equal(t, imageData, uploaded.Data)
 }
 
+func TestWokeyGrokMultiImageEditWire(t *testing.T) {
+	t.Setenv(xai.EnvAllowUnsafeURLOverrides, "true")
+	var refs [][]byte
+	var items []map[string]string
+	for i := 0; i < 4; i++ {
+		img := image.NewRGBA(image.Rect(0, 0, 8, 8))
+		img.Set(i, i, color.RGBA{R: 255, A: 255})
+		var buf bytes.Buffer
+		require.NoError(t, png.Encode(&buf, img))
+		refs = append(refs, buf.Bytes())
+		items = append(items, map[string]string{"type": "image_url", "url": "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())})
+	}
+	for _, form := range []string{"images", "image", "multipart"} {
+		t.Run(form, func(t *testing.T) {
+			var body []byte
+			ct := "application/json"
+			if form == "multipart" {
+				var buf bytes.Buffer
+				w := multipart.NewWriter(&buf)
+				for k, v := range map[string]string{"model": "grok-imagine-image-2.0", "prompt": "four refs", "n": "1", "resolution": "2k"} {
+					require.NoError(t, w.WriteField(k, v))
+				}
+				for i, ref := range refs {
+					h := textproto.MIMEHeader{"Content-Type": {"image/png"}, "Content-Disposition": {fmt.Sprintf("form-data; name=\"image[]\"; filename=\"%d.png\"", i)}}
+					p, err := w.CreatePart(h)
+					require.NoError(t, err)
+					_, err = p.Write(ref)
+					require.NoError(t, err)
+				}
+				require.NoError(t, w.Close())
+				body = buf.Bytes()
+				ct = w.FormDataContentType()
+			} else {
+				var err error
+				body, err = json.Marshal(map[string]any{"model": "grok-imagine-image-2.0", "prompt": "four refs", "n": 1, "resolution": "2k", "aspect_ratio": "1:1", form: items})
+				require.NoError(t, err)
+			}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest("POST", "/v1/images/edits", bytes.NewReader(body))
+			c.Request.Header.Set("Content-Type", ct)
+			up := &httpUpstreamRecorder{resp: &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"data":[{"b64_json":"aW1hZ2U="}]}`))}}
+			svc := &OpenAIGatewayService{httpUpstream: up}
+			_, err := svc.ForwardGrokMedia(context.Background(), c, hardeningGrokAccount(), GrokMediaEndpointImagesEdits, "", body, ct)
+			require.NoError(t, err)
+			require.Len(t, up.requests, 1)
+			require.Equal(t, "/v1/images/edits", up.lastReq.URL.Path)
+			media, params, err := mime.ParseMediaType(up.lastReq.Header.Get("Content-Type"))
+			require.NoError(t, err)
+			require.Equal(t, "multipart/form-data", media)
+			reader := multipart.NewReader(bytes.NewReader(up.lastBody), params["boundary"])
+			var got [][]byte
+			fields := map[string]string{}
+			for {
+				part, err := reader.NextPart()
+				if err == io.EOF {
+					break
+				}
+				require.NoError(t, err)
+				data, err := io.ReadAll(part)
+				require.NoError(t, err)
+				if part.FileName() != "" {
+					require.Equal(t, "image", part.FormName())
+					require.Equal(t, "image/png", part.Header.Get("Content-Type"))
+					got = append(got, data)
+				} else {
+					fields[part.FormName()] = string(data)
+				}
+			}
+			require.Equal(t, refs, got)
+			require.Equal(t, "four refs", fields["prompt"])
+			require.Equal(t, "1", fields["n"])
+			require.NotContains(t, fields, "images")
+			if form == "images" || form == "multipart" {
+				_, _, err = prepareGrokMediaForwardBody(GrokMediaEndpointImagesEdits, body, ct)
+				require.ErrorContains(t, err, "maximum of 3")
+			}
+		})
+	}
+}
+
+func TestWokeyGrokMultiImageEditMultipartRejectsAmbiguousInputs(t *testing.T) {
+	url := "data:image/png;base64," + base64.StdEncoding.EncodeToString(testWokeyPNG)
+	for _, tc := range []struct{ field, value, want string }{
+		{"image", url, "cannot mix files"},
+		{"image[]", url, "require file uploads"},
+		{"image_url", " ", "empty image reference"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			var buf bytes.Buffer
+			w := multipart.NewWriter(&buf)
+			part, err := w.CreateFormFile("image", "first.png")
+			require.NoError(t, err)
+			_, err = part.Write(testWokeyPNG)
+			require.NoError(t, err)
+			require.NoError(t, w.WriteField(tc.field, tc.value))
+			require.NoError(t, w.Close())
+			_, _, err = prepareGrokMediaForwardBodyForAccount(hardeningGrokAccount(), GrokMediaEndpointImagesEdits, buf.Bytes(), w.FormDataContentType())
+			var inputErr *GrokImageEditInputValidationError
+			require.ErrorAs(t, err, &inputErr)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
+func TestWokeyGrokMultiImageEditLimits(t *testing.T) {
+	t.Setenv(xai.EnvAllowUnsafeURLOverrides, "true")
+	url := "data:image/png;base64," + base64.StdEncoding.EncodeToString(testWokeyPNG)
+	for _, tc := range []struct {
+		name string
+		refs []string
+		want string
+	}{
+		{"valid duplicate references", []string{url, url, url, url, url, url, url, url}, ""},
+		{"too many", []string{url, url, url, url, url, url, url, url, url}, "1 to 8"},
+		{"bad last image", []string{url, url, url, "data:image/png;base64,AAAA"}, "MIME type"},
+		{"external last image", []string{url, url, url, "https://images.example/a.png"}, "remote image URLs"},
+		{"missing last image", []string{url, url, url, ""}, "reference 4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := json.Marshal(map[string]any{"model": "grok-imagine-image-2.0", "prompt": "test", "images": tc.refs})
+			require.NoError(t, err)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest("POST", "/v1/images/edits", bytes.NewReader(body))
+			up := &httpUpstreamRecorder{resp: &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"data":[{"b64_json":"aW1hZ2U="}]}`))}}
+			svc := &OpenAIGatewayService{httpUpstream: up}
+			_, err = svc.ForwardGrokMedia(context.Background(), c, hardeningGrokAccount(), GrokMediaEndpointImagesEdits, "", body, "application/json")
+			if tc.want == "" {
+				require.NoError(t, err)
+				require.Len(t, up.requests, 1)
+				return
+			}
+			var inputErr *GrokImageEditInputValidationError
+			require.ErrorAs(t, err, &inputErr)
+			require.ErrorContains(t, err, tc.want)
+			require.Empty(t, up.requests)
+		})
+	}
+}
+
 func TestPrepareWokeyGrokImageEditBodyRejectsUnsupportedInputs(t *testing.T) {
 	dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(testWokeyPNG)
 	tests := []struct {
@@ -149,10 +289,10 @@ func TestPrepareWokeyGrokImageEditBodyRejectsUnsupportedInputs(t *testing.T) {
 		body string
 		want string
 	}{
-		{name: "missing image", body: `{"model":"grok-edit","prompt":"edit"}`, want: "requires one image"},
+		{name: "missing image", body: `{"model":"grok-edit","prompt":"edit"}`, want: "requires 1 to 8"},
 		{name: "external image URL", body: `{"model":"grok-edit","prompt":"edit","image":{"url":"https://images.example/image.png"}}`, want: "remote image URLs are not supported"},
 		{name: "image and images conflict", body: fmt.Sprintf(`{"model":"grok-edit","prompt":"edit","image":"%s","images":["%s"]}`, dataURL, dataURL), want: "cannot both be set"},
-		{name: "multiple image array", body: fmt.Sprintf(`{"model":"grok-edit","prompt":"edit","images":["%s","%s"]}`, dataURL, dataURL), want: "exactly one image"},
+		{name: "empty image array", body: `{"model":"grok-edit","prompt":"edit","images":[]}`, want: "requires 1 to 8"},
 		{name: "mask", body: fmt.Sprintf(`{"model":"grok-edit","prompt":"edit","image":"%s","mask":"%s"}`, dataURL, dataURL), want: "does not support mask"},
 		{name: "reference images", body: fmt.Sprintf(`{"model":"grok-edit","prompt":"edit","reference_images":["%s"]}`, dataURL), want: "does not support reference_images"},
 		{name: "non-base64 data URL", body: `{"model":"grok-edit","prompt":"edit","image":"data:image/png,abc"}`, want: "requires a base64 Data URL"},
