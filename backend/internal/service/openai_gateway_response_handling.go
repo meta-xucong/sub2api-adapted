@@ -1317,6 +1317,7 @@ func mergeOpenAIUsagePresentFields(dst *OpenAIUsage, src OpenAIUsage, usageNode,
 	if dst == nil {
 		return
 	}
+	dst.HostedSearchCalls = max(dst.HostedSearchCalls, src.HostedSearchCalls)
 	if !openAIUsageHasTokens(&src) && openAIUsageHasTokens(dst) {
 		return
 	}
@@ -1392,6 +1393,7 @@ func mergeOpenAIUsageNonZero(dst *OpenAIUsage, src OpenAIUsage) {
 	if dst == nil {
 		return
 	}
+	dst.HostedSearchCalls = max(dst.HostedSearchCalls, src.HostedSearchCalls)
 	if src.InputTokens > 0 {
 		dst.InputTokens = src.InputTokens
 	}
@@ -1492,7 +1494,32 @@ func extractOpenAIUsageFromJSONBytes(body []byte) (OpenAIUsage, bool) {
 		return OpenAIUsage{}, false
 	}
 	mergeHostedImageGenToolUsage(imageUsageNode, &usage)
+	if bytes.Contains(body, []byte(`"web_search_call"`)) {
+		usage.HostedSearchCalls = completedHostedSearchCalls(body)
+	}
 	return usage, true
+}
+
+// Only provider output is billable. Never count tool declarations, deltas,
+// user text, or multiple snapshots of the same completed response.
+func completedHostedSearchCalls(body []byte) int {
+	for _, path := range []string{"output", "response.output", "data.output", "data.response.output"} {
+		output := gjson.GetBytes(body, path)
+		if !output.IsArray() {
+			continue
+		}
+		seen := make(map[string]struct{})
+		output.ForEach(func(_, item gjson.Result) bool {
+			if item.Get("type").String() == "web_search_call" && item.Get("status").String() == "completed" {
+				if id := item.Get("id"); id.Type == gjson.String && id.Str != "" {
+					seen[id.Str] = struct{}{}
+				}
+			}
+			return true
+		})
+		return len(seen)
+	}
+	return 0
 }
 
 func openAIUsageNodesFromJSONBytes(body []byte) (gjson.Result, gjson.Result) {

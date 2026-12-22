@@ -882,7 +882,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		ctx, s.wokeyActualBillingLookup, result.RequestID, result.UpstreamHeaders, apiKey, account, effectiveBillingModel, cost, routeTokenPricingEligible, routeBaseMultiplier,
 	)
 	applyUnifiedGatewayYeTokenActualBillingCost(
-		ctx, s.yeTokenActualBillingLookup, result.RequestID, result.UpstreamHeaders, apiKey, account, effectiveBillingModel, cost, routeTokenPricingEligible, routeBaseMultiplier,
+		ctx, s.yeTokenActualBillingLookup, result.RequestID, result.UpstreamHeaders, apiKey, account, effectiveBillingModel, cost, routeTokenPricingEligible, routeBaseMultiplier, 0,
 	)
 
 	// 判断计费方式：订阅模式 vs 余额模式

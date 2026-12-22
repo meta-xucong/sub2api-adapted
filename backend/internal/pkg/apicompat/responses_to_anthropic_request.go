@@ -126,6 +126,14 @@ func responsesToAnthropicRequest(req *ResponsesRequest, allowCompactionBridge bo
 
 	// reasoning.effort → output_config.effort + thinking
 	if req.Reasoning != nil && req.Reasoning.Effort != "" {
+		if req.Model == "claude-opus-5-6" || req.Model == "claude-sonnet-5-6" {
+			switch req.Reasoning.Effort {
+			case "low", "medium", "high", "xhigh", "max":
+				out.Thinking = &AnthropicThinking{Type: "adaptive"}
+				out.OutputConfig = &AnthropicOutputConfig{Effort: req.Reasoning.Effort}
+				return out, nil
+			}
+		}
 		effort := mapResponsesEffortToAnthropic(req.Reasoning.Effort)
 		out.OutputConfig = &AnthropicOutputConfig{Effort: effort}
 		// Enable thinking for non-low efforts

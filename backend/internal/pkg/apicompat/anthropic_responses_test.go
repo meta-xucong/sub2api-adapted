@@ -1834,6 +1834,20 @@ func TestAnthropicEventToResponses_CacheTokensFromMessageDelta(t *testing.T) {
 	assert.Equal(t, 11, completed.Response.Usage.InputTokensDetails.CachedTokens)
 }
 
+func TestClaude56AdaptiveEffort(t *testing.T) {
+	for _, id := range []string{"claude-opus-5-6", "claude-sonnet-5-6"} {
+		for _, level := range []string{"low", "medium", "high", "xhigh", "max"} {
+			req := &ResponsesRequest{Model: id, Input: json.RawMessage(`"OK"`), Reasoning: &ResponsesReasoning{Effort: level}}
+			out, err := ResponsesToAnthropicRequest(req)
+			require.NoError(t, err)
+			require.NotNil(t, out.Thinking)
+			require.Equal(t, "adaptive", out.Thinking.Type)
+			require.Zero(t, out.Thinking.BudgetTokens)
+			require.Equal(t, level, out.OutputConfig.Effort)
+		}
+	}
+}
+
 func TestOpus55ResponsesAdaptiveThinkingAndToolChoice(t *testing.T) {
 	for _, effort := range []string{"", "low", "medium", "high", "xhigh", "max"} {
 		req := &ResponsesRequest{Model: "claude-opus-5-5", Input: json.RawMessage(`"hello"`), Reasoning: &ResponsesReasoning{Effort: effort}}

@@ -128,7 +128,7 @@ func unifiedGatewayManagedRouteBillingModel(ctx context.Context, account *Accoun
 	return billingModel
 }
 
-func applyUnifiedGatewayYeTokenActualBillingCost(ctx context.Context, lookup unifiedGatewayYeTokenActualBillingLookup, requestID string, headers http.Header, apiKey *APIKey, account *Account, billingModel string, cost *CostBreakdown, tokenPricingEligible bool, groupMultiplier float64) {
+func applyUnifiedGatewayYeTokenActualBillingCost(ctx context.Context, lookup unifiedGatewayYeTokenActualBillingLookup, requestID string, headers http.Header, apiKey *APIKey, account *Account, billingModel string, cost *CostBreakdown, tokenPricingEligible bool, groupMultiplier float64, searches int) {
 	if lookup == nil || cost == nil || !tokenPricingEligible || !isYeTokenAPIKeyAccount(account) {
 		return
 	}
@@ -139,27 +139,36 @@ func applyUnifiedGatewayYeTokenActualBillingCost(ctx context.Context, lookup uni
 		return
 	}
 	matched := false
+	var searchCharge float64
 	for _, entry := range decision.Entries {
 		if entry.AccountID == account.ID && entry.Model == billingModel && entry.Kind == UnifiedGatewayRoutePricingToken &&
 			(legacyReceiptScope || (account.Platform == PlatformOpenAI && entry.TokenBasePrice != nil)) {
 			matched = true
+			// YeToken web_search costs 10 per 1000 before line and customer
+			// multipliers. An exact quota receipt already includes the surcharge.
+			if searches > 0 && account.Platform == PlatformOpenAI && strings.HasPrefix(billingModel, "gpt-") && entry.Multiplier != nil && cost.routePricingApplied {
+				searchCharge = float64(searches) * 0.01 * (*entry.Multiplier) * groupMultiplier
+			}
 			break
 		}
 	}
 	if !matched {
 		return
 	}
-	warn := func(code string) {
+	fallback := func(code string) {
+		if searchCharge > 0 && finiteNonNegative(cost.ActualCost+searchCharge) {
+			cost.ActualCost = QuantizeUsageBillingAmount(cost.ActualCost + searchCharge)
+		}
 		logger.L().With(zap.String("component", "service.gateway"), zap.Int64("account_id", account.ID), zap.String("request_id", requestID), zap.String("code", code)).Warn("yetoken_actual_billing.unverified_existing_price")
 	}
 	upstreamID := UpstreamRequestIDFromHeaders(account, headers)
 	if upstreamID == "" {
-		warn("upstream_request_id_missing")
+		fallback("upstream_request_id_missing")
 		return
 	}
 	amount, err := lookup.LookupActualAmount(ctx, account, upstreamID)
 	if err != nil {
-		warn(err.Error())
+		fallback(err.Error())
 		return
 	}
 	// quota already includes YeToken's purchase/line discount and tool charges.

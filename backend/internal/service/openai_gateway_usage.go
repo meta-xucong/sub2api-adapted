@@ -377,7 +377,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		ctx, s.wokeyActualBillingLookup, result.RequestID, result.UpstreamHeaders, apiKey, account, routeBillingModel, cost, routeTokenPricingEligible, baseMultiplier,
 	)
 	applyUnifiedGatewayYeTokenActualBillingCost(
-		ctx, s.yeTokenActualBillingLookup, result.RequestID, result.UpstreamHeaders, apiKey, account, routeBillingModel, cost, routeTokenPricingEligible, baseMultiplier,
+		ctx, s.yeTokenActualBillingLookup, result.RequestID, result.UpstreamHeaders, apiKey, account, routeBillingModel, cost, routeTokenPricingEligible, baseMultiplier, result.Usage.HostedSearchCalls,
 	)
 
 	// Determine billing type

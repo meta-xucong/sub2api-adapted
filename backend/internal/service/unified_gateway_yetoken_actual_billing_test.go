@@ -120,7 +120,7 @@ func TestYeTokenActualBillingScopeAndMissingBillKeepExistingCost(t *testing.T) {
 				ctx = context.Background()
 			}
 			cost := &CostBreakdown{TotalCost: 0.01, ActualCost: 0.02}
-			applyUnifiedGatewayYeTokenActualBillingCost(ctx, lookup, "local", headers, &APIKey{GroupID: routePricingInt64Ptr(16)}, account, model, cost, eligible, 1.25)
+			applyUnifiedGatewayYeTokenActualBillingCost(ctx, lookup, "local", headers, &APIKey{GroupID: routePricingInt64Ptr(16)}, account, model, cost, eligible, 1.25, 0)
 			require.Equal(t, 0.01, cost.TotalCost)
 			if name == "exact" {
 				require.InDelta(t, 0.000115, cost.ActualCost, 1e-12)
@@ -145,7 +145,7 @@ func TestYeTokenActualBillingQuotaIncludesSearchFeeOnce(t *testing.T) {
 	account := yeTokenAccountForTest()
 	ctx := WithUnifiedGatewayRoutePricingDecision(context.Background(), wokeyRouteDecisionForTest(16, account.ID, "gpt-6-sol", "manual", 0.15))
 	cost := &CostBreakdown{TotalCost: 0.05, ActualCost: 0.0083748375}
-	applyUnifiedGatewayYeTokenActualBillingCost(ctx, lookup, "local", http.Header{"X-Oneapi-Request-Id": []string{"gpt"}}, &APIKey{GroupID: routePricingInt64Ptr(16)}, account, "gpt-6-sol", cost, true, 1.25)
+	applyUnifiedGatewayYeTokenActualBillingCost(ctx, lookup, "local", http.Header{"X-Oneapi-Request-Id": []string{"gpt"}}, &APIKey{GroupID: routePricingInt64Ptr(16)}, account, "gpt-6-sol", cost, true, 1.25, 0)
 	require.InDelta(t, 0.014, cost.ActualCost, 1e-12)
 	require.Equal(t, 0.05, cost.TotalCost)
 }
@@ -178,13 +178,60 @@ func TestYeTokenGuomoUsesMatchedAliasAndExactReceipt(t *testing.T) {
 
 	h := http.Header{"X-Oneapi-Request-Id": []string{"real-upstream-id"}}
 	lookup := &wokeyActualBillingLookupStub{err: context.DeadlineExceeded}
-	applyUnifiedGatewayYeTokenActualBillingCost(ctx, lookup, "local", h, key, a, requested, cost, true, 1.25)
+	applyUnifiedGatewayYeTokenActualBillingCost(ctx, lookup, "local", h, key, a, requested, cost, true, 1.25, 0)
 	require.InDelta(t, 0.0000292575, cost.ActualCost, 1e-12)
 
 	lookup.err = nil
 	lookup.amount = decimal.RequireFromString("0.000024")
-	applyUnifiedGatewayYeTokenActualBillingCost(ctx, lookup, "local", h, key, a, requested, cost, true, 1.25)
+	applyUnifiedGatewayYeTokenActualBillingCost(ctx, lookup, "local", h, key, a, requested, cost, true, 1.25, 0)
 	require.Equal(t, "real-upstream-id", lookup.requestID)
 	require.InDelta(t, 0.00003000, cost.ActualCost, 1e-12)
 	require.Equal(t, 0.000011703, cost.TotalCost)
+}
+
+func TestYeTokenHostedSearchFallback(t *testing.T) {
+	const response = `{"usage":{"input_tokens":10},"output":[{"type":"web_search_call","id":"s1","status":"completed"},{"type":"web_search_call","id":"s1","status":"completed"},{"type":"web_search_call","id":"s2","status":"completed"},{"type":"web_search_call","id":"s3","status":"failed"},{"type":"function_call","id":"f","status":"completed"}]}`
+	usage, ok := extractOpenAIUsageFromJSONBytes([]byte(response))
+	require.True(t, ok)
+	require.Equal(t, 2, usage.HostedSearchCalls)
+	var stream OpenAIUsage
+	for range 2 {
+		(&OpenAIGatewayService{}).parseSSEUsage(`{"type":"response.completed","response":`+response+"}", &stream)
+	}
+	require.Equal(t, 2, stream.HostedSearchCalls)
+	for _, tc := range []struct {
+		name  string
+		count int
+		want  float64
+	}{
+		{"fallback", 2, .02125}, {"exact", 2, .000115}, {"no search", 0, .02}, {"different provider", 2, .02}, {"missing header", 2, .02125}, {"image", 2, .02}, {"different group", 2, .02}, {"no price", 2, .02},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := yeTokenAccountForTest()
+			a.Platform = PlatformOpenAI
+			if tc.name == "different provider" {
+				a.Credentials["base_url"] = "https://api.wokey.ai"
+			}
+			const model = "gpt-6.3-astra"
+			d := wokeyRouteDecisionForTest(16, a.ID, model, "manual", .05)
+			d.Entries[0].TokenBasePrice = nil
+			ctx := WithUnifiedGatewayRoutePricingDecision(context.Background(), d)
+			cost := &CostBreakdown{TotalCost: .1, ActualCost: .02, routePricingApplied: tc.name != "no price"}
+			key := &APIKey{GroupID: routePricingInt64Ptr(16)}
+			if tc.name == "different group" {
+				key.GroupID = routePricingInt64Ptr(17)
+			}
+			h := http.Header{"X-Oneapi-Request-Id": []string{"id"}}
+			if tc.name == "missing header" {
+				h = nil
+			}
+			lookup := &wokeyActualBillingLookupStub{amount: decimal.RequireFromString("0.000092")}
+			if tc.name != "exact" {
+				lookup.err = context.DeadlineExceeded
+			}
+			applyUnifiedGatewayYeTokenActualBillingCost(ctx, lookup, "local", h, key, a, model, cost, tc.name != "image", 1.25, tc.count)
+			require.InDelta(t, tc.want, cost.ActualCost, 1e-12)
+			require.Equal(t, .1, cost.TotalCost)
+		})
+	}
 }
