@@ -1075,6 +1075,9 @@ func (s *SettingService) prepareSingleUnifiedGatewayRoutePricingDecision(ctx con
 		var inputTokens, outputTokens int
 		if vision := req.visionTokens; vision != nil {
 			inputTokens, outputTokens = vision.input, vision.output
+		} else if isSmartRouterGPTTextModel(req.Model) {
+			// Use the same input cap, output cap and default as native GPT reservations.
+			inputTokens, outputTokens = tokenCounts(inflightReservationCfg(s.cfg), req.BodyBytes, req.MaxTokens)
 		} else {
 			inputTokens = max(req.BodyBytes, 0) / inflightInputBytesPerTokenEstimate
 			outputTokens = req.MaxTokens

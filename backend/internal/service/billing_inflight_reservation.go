@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/google/uuid"
@@ -284,6 +285,12 @@ func (s *BillingCacheService) reserveInflight(ctx context.Context, user *User, g
 	}
 	if !allowed {
 		logger.LegacyPrintf("service.billing_cache", "inflight reservation rejected: user=%d balance=%.6f inflight=%.6f estimate=%.6f", user.ID, balance, inflight, estimate)
+		if inflight > 0 && balance >= estimate {
+			// Keep the billing error code and never mutate the shared sentinel.
+			reserved := infraerrors.Clone(ErrInsufficientBalance)
+			reserved.Message = "Funds held by other requests leave insufficient balance for this request. Please retry after they finish."
+			return nil, reserved
+		}
 		return nil, ErrInsufficientBalance
 	}
 

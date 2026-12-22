@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/stretchr/testify/require"
 )
@@ -360,6 +361,49 @@ func TestPrepareUnifiedGatewayRoutePricingReservationUsesMaximumRouteEstimate(t 
 		InflightEstimateRequest{Model: "glm-5.2", Kind: InflightEstimateToken}, 0.1, true, 1,
 	)
 	require.False(t, planned, "route tariffs must not cross the configured Composite group")
+}
+
+func TestGPTTextRouteReservationUsesNativeBounds(t *testing.T) {
+	const model = "gpt-6.1-terra"
+	snapshot, err := buildUnifiedGatewayRoutePricingSnapshot(UnifiedGatewayRoutePricingConfig{
+		TargetGroupID: 7, Revision: 1,
+		Entries: []UnifiedGatewayRoutePricingEntry{
+			{AccountID: 42, Model: model, Kind: UnifiedGatewayRoutePricingToken, TokenBasePrice: routePricingTokenBase(10, 20, 0, 0, 0, 0)},
+			{AccountID: 43, Model: "gpt-image-2", Kind: UnifiedGatewayRoutePricingImage, ImageSize: "1K", ImageQuality: "high", UnitPrice: routePricingFloat(0.25)},
+		},
+	})
+	require.NoError(t, err)
+	group := &Group{ID: 7, Platform: PlatformComposite, RateMultiplier: 1}
+	key := &APIKey{GroupID: &group.ID, Group: group}
+	cfg := &config.Config{}
+	cfg.Billing.InflightReservation = config.InflightReservationConfig{MaxInputTokens: 1000, MaxOutputTokens: 500, DefaultMaxTokens: 200}
+	settings := &SettingService{cfg: cfg}
+	settings.routePricingSnapshot.Store(snapshot)
+	for _, tc := range []struct {
+		name             string
+		bytes, maxTokens int
+		native, want     float64
+	}{
+		{"short text", 400, 100, 0, 0.003},
+		{"configured default", 400, 0, 0, 0.005},
+		{"both caps", 80_000, 5000, 0, 0.02},
+		{"native still wins", 80_000, 5000, 0.1, 0.1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := InflightEstimateRequest{Model: model, BodyBytes: tc.bytes, MaxTokens: tc.maxTokens}
+			_, amount, planned := settings.prepareUnifiedGatewayRoutePricingDecision(context.Background(), key, req, tc.native, tc.native > 0, 1)
+			require.True(t, planned)
+			require.InDelta(t, tc.want, amount, 1e-12)
+		})
+	}
+	req := InflightEstimateRequest{Model: model, BodyBytes: 9_145_060,
+		ResponsesImage: &InflightEstimateRequest{Model: "gpt-image-2", Kind: InflightEstimateImage, ImageSize: "1024x1024", ImageQuality: "high", Units: 2}}
+	ctx, amount, planned := settings.prepareUnifiedGatewayRoutePricingDecision(context.Background(), key, req, 0, false, 1)
+	require.True(t, planned)
+	require.InDelta(t, 0.50, amount, 1e-12, "image floor remains independently priced")
+	decision, ok := UnifiedGatewayRoutePricingDecisionFromContext(ctx)
+	require.True(t, ok)
+	require.NotNil(t, decision.ResponsesImage)
 }
 
 func TestPrepareUnifiedGatewayRoutePricingImageEstimateUsesHighestFixedPrice(t *testing.T) {
