@@ -699,7 +699,7 @@ func prepareGrokVideoCompletionBilling(
 		reqLog.Debug("grok_media.video_billing_already_claimed", zap.String("request_id", taskRequestID))
 		return nil
 	}
-	// Re-merge with pending: resolution is request-only; model/duration fill gaps.
+	// Fill missing completion metadata from the original submission.
 	merged := *statusResult
 	if pending != nil {
 		if strings.TrimSpace(merged.Model) == "" {
@@ -711,8 +711,8 @@ func prepareGrokVideoCompletionBilling(
 		if strings.TrimSpace(merged.UpstreamModel) == "" {
 			merged.UpstreamModel = pending.UpstreamModel
 		}
-		// Official status omits resolution — always prefer create request.
-		if strings.TrimSpace(pending.VideoResolution) != "" {
+		// Native status omits resolution. Wokey can explicitly return the output SKU.
+		if merged.VideoResolution == "" && strings.TrimSpace(pending.VideoResolution) != "" {
 			merged.VideoResolution = pending.VideoResolution
 		}
 		if merged.VideoDurationSeconds <= 0 {

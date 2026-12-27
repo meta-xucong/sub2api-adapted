@@ -306,13 +306,14 @@ func parseOpenAIImagesJSONRequest(body []byte, req *OpenAIImagesRequest) error {
 				return fmt.Errorf("invalid images field type")
 			}
 			for _, item := range images.Array() {
-				if imageURL := strings.TrimSpace(item.Get("image_url").String()); imageURL != "" {
+				if imageURL := strings.TrimSpace(item.Get("image_url").String()); item.Get("image_url").Type == gjson.String && imageURL != "" {
 					req.InputImageURLs = append(req.InputImageURLs, imageURL)
 					continue
 				}
 				if item.Get("file_id").Exists() {
 					return fmt.Errorf("images[].file_id is not supported (use images[].image_url instead)")
 				}
+				return fmt.Errorf("each images[] entry requires a nonempty image_url")
 			}
 		}
 		if maskImageURL := strings.TrimSpace(gjson.GetBytes(body, "mask.image_url").String()); maskImageURL != "" {
@@ -637,6 +638,74 @@ func (s *OpenAIGatewayService) ForwardImages(
 	}
 }
 
+// Only the Wokey GPT Image route has these limits. Reject the entire
+// request before submission instead of truncating references or dropping a mask.
+func validateWokeyImageRequest(r *OpenAIImagesRequest) *OpenAIImagesUpstreamError {
+	bad := func(msg string) *OpenAIImagesUpstreamError {
+		return &OpenAIImagesUpstreamError{StatusCode: 400, ErrorType: "invalid_request_error", Code: "unsupported_image_parameters", Message: msg}
+	}
+	if r.N > 1 {
+		return bad("此 GPT Image 线路每次只支持生成 1 张图")
+	}
+	if r.HasMask {
+		return bad("此 GPT Image 线路暂不支持蒙版编辑")
+	}
+	if !r.IsEdits() {
+		return nil
+	}
+	if !r.Multipart && gjson.GetBytes(r.Body, "image").Exists() {
+		return bad("请使用 images[].image_url 提交所有参考图，不要与 image 字段混用")
+	}
+	count := len(r.InputImageURLs) + len(r.Uploads)
+	if count < 1 || count > 8 {
+		return bad("此 GPT Image 线路要求 1–8 张参考图，请调整数量")
+	}
+	total := 0
+	const maxImage = 10 << 20
+	for _, u := range r.Uploads {
+		if len(u.Data) == 0 || len(u.Data) > maxImage {
+			return bad("参考图不能为空，每张不得超过 10 MB")
+		}
+		switch http.DetectContentType(u.Data) {
+		case "image/png", "image/jpeg", "image/webp":
+		default:
+			return bad("参考图只支持 PNG、JPEG 或 WebP 格式")
+		}
+		total += len(u.Data)
+	}
+	for _, ref := range r.InputImageURLs {
+		header, data, ok := strings.Cut(ref, ",")
+		if ok {
+			switch strings.ToLower(header) {
+			case "data:image/png;base64", "data:image/jpeg;base64", "data:image/webp;base64":
+			default:
+				return bad("参考图只支持 PNG、JPEG 或 WebP 格式")
+			}
+		} else {
+			// Bare base64 is also supported. Inspect its header without fetching URLs.
+			prefix, err := base64.StdEncoding.DecodeString(ref[:min(24, len(ref))])
+			if err != nil {
+				return bad("此 GPT Image 线路要求内嵌 PNG、JPEG 或 WebP 的 Base64 参考图")
+			}
+			switch http.DetectContentType(prefix) {
+			case "image/png", "image/jpeg", "image/webp":
+			default:
+				return bad("参考图只支持 PNG、JPEG 或 WebP 格式")
+			}
+			data = ref
+		}
+		size := base64.RawStdEncoding.DecodedLen(len(strings.TrimRight(data, "=")))
+		if size == 0 || size > maxImage {
+			return bad("参考图不能为空，每张不得超过 10 MB")
+		}
+		total += size
+	}
+	if total > 4*maxImage {
+		return bad("参考图合计不得超过 40 MB")
+	}
+	return nil
+}
+
 func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 	ctx context.Context,
 	c *gin.Context,
@@ -673,11 +742,15 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 	upstreamParsed := *parsed
 	upstreamParsed.Model = upstreamModel
 	// Wokey's JSON edit API uses a scalar for one reference and an array for several.
-	if account.ID == 27 && isWokeyAPIKeyAccount(account) && parsed.IsEdits() && !parsed.Multipart {
-		references := parsed.InputImageURLs
-		if len(references) == 0 {
-			return nil, fmt.Errorf("Wokey image edit requires a reference image")
+	wokey := account.ID == 27 && isWokeyAPIKeyAccount(account)
+	if wokey {
+		if err := validateWokeyImageRequest(parsed); err != nil {
+			writeOpenAIImagesUpstreamErrorResponse(c, err)
+			return nil, err
 		}
+	}
+	if wokey && parsed.IsEdits() && !parsed.Multipart {
+		references := parsed.InputImageURLs
 		var image any = references
 		if len(references) == 1 {
 			image = references[0]

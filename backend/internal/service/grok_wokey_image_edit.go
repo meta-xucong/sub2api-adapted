@@ -47,9 +47,11 @@ func wokeyGrokImageEditInputErrorf(format string, args ...any) error {
 // into Wokey's image-file multipart contract. It deliberately does not use the
 // account's video transport setting, which is scoped to video requests.
 func isWokeyGrokImageEdit(account *Account, endpoint GrokMediaEndpoint) bool {
-	return account != nil && account.IsGrok() &&
-		endpoint == GrokMediaEndpointImagesEdits &&
-		xai.IsWokeyAPIBaseURL(account.GetGrokMediaBaseURL())
+	return endpoint == GrokMediaEndpointImagesEdits && isWokeyGrokImageAccount(account)
+}
+
+func isWokeyGrokImageAccount(account *Account) bool {
+	return account != nil && account.IsGrok() && xai.IsWokeyAPIBaseURL(account.GetGrokMediaBaseURL())
 }
 
 // prepareWokeyGrokImageEditBody is the final wire-format adapter for Wokey's

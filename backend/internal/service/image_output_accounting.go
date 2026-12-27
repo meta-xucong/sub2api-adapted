@@ -65,7 +65,7 @@ func (c *openAIImageOutputCounter) AddJSONResponse(body []byte) {
 	if hasOpenAIResponsesImageGenerationCallJSON(body) {
 		c.hasResponsesImageGenerationCall = true
 	}
-	c.addDataArray(gjson.GetBytes(body, "data"))
+	c.addDataArray(gjson.GetBytes(body, "data"), gjson.GetBytes(body, "size"))
 	c.addOutputArray(gjson.GetBytes(body, "output"))
 	c.addOutputArray(gjson.GetBytes(body, "response.output"))
 }
@@ -86,7 +86,7 @@ func (c *openAIImageOutputCounter) AddSSEData(data []byte) {
 	case "response.image_generation_call.partial_image", "image_generation.partial_image", "image_edit.partial_image":
 		return
 	}
-	c.addDataArray(root.Get("data"))
+	c.addDataArray(root.Get("data"), root.Get("size"))
 
 	switch eventType {
 	case "response.output_item.done":
@@ -239,7 +239,7 @@ func (c *openAIImageOutputCounter) AddSSEBody(body string) {
 	forEachOpenAISSEDataPayload(body, c.AddSSEData)
 }
 
-func (c *openAIImageOutputCounter) addDataArray(data gjson.Result) {
+func (c *openAIImageOutputCounter) addDataArray(data, rootSize gjson.Result) {
 	if !data.IsArray() {
 		return
 	}
@@ -256,7 +256,11 @@ func (c *openAIImageOutputCounter) addDataArray(data gjson.Result) {
 			continue
 		}
 		imageCount++
-		if size := strings.TrimSpace(item.Get("size").String()); size != "" {
+		size := item.Get("size")
+		if size.Type != gjson.String || strings.TrimSpace(size.String()) == "" {
+			size = rootSize
+		}
+		if size := strings.TrimSpace(size.Str); size != "" {
 			sizes = append(sizes, size)
 		}
 	}

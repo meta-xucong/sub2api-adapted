@@ -143,6 +143,10 @@ func (s *OpenAIGatewayService) ReportSmartRouterImageResult(requestCtx context.C
 	if OpenAIImageRequestContextErr(requestCtx) != nil {
 		return
 	}
+	var rejected *OpenAIImagesUpstreamError
+	if errors.As(err, &rejected) && rejected != nil && rejected.Code == "unsupported_image_parameters" {
+		return // Local capability check: no upstream was contacted.
+	}
 	s.reportSmartRouterImageResult(requestCtx, "production", account, parsed, result, err, durationMs)
 }
 

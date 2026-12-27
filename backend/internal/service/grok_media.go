@@ -69,6 +69,8 @@ type GrokMediaRequestInfo struct {
 	DurationSeconds    int
 	InputImageURLs     []string
 	ReferenceImageURLs []string
+	videoResolution    string
+	videoSeconds       string
 	MaskImageURL       string
 	Uploads            []OpenAIImagesUpload
 	MaskUpload         *OpenAIImagesUpload
@@ -136,9 +138,20 @@ func ParseGrokMediaRequest(contentType string, body []byte) GrokMediaRequestInfo
 	info.SizeTier = NormalizeImageBillingTierOrDefault(info.Size)
 	if resolution := grokImagineImageResolution(info.ImageResolution); resolution != "" {
 		info.SizeTier = NormalizeImageBillingTierOrDefault(resolution)
+		if info.Model == "grok-imagine-image-2.0" && strings.EqualFold(info.Size, "auto") {
+			info.Size = "" // reserve the explicitly requested tier
+		}
 	}
 	info.AspectRatio = strings.TrimSpace(info.AspectRatio)
 	info.ImageResolution = grokImagineImageResolution(info.ImageResolution)
+	// The hold is calculated before an upstream is selected. The two 1.5
+	// models accept native aliases as well as the xAI fields.
+	if grokVideo15Model(info.Model) {
+		info.Resolution = firstNonEmpty(info.videoResolution, info.Resolution)
+		if seconds, e := strconv.Atoi(info.videoSeconds); e == nil {
+			info.DurationSeconds = seconds
+		}
+	}
 	info.Resolution = NormalizeVideoBillingResolutionOrDefault(info.Resolution)
 	info.DurationSeconds = NormalizeVideoBillingDurationSecondsOrDefault(info.DurationSeconds)
 	if info.N <= 0 {
@@ -181,6 +194,12 @@ func parseGrokMediaJSONRequest(body []byte, info *GrokMediaRequestInfo) {
 	}
 	appendJSONImageURLs(gjson.GetBytes(body, "image"))
 	appendJSONImageURLs(gjson.GetBytes(body, "images"))
+	if grokVideo15Model(info.Model) {
+		appendJSONImageURLs(gjson.GetBytes(body, "first_frame"))
+		appendJSONImageURLs(gjson.GetBytes(body, "last_frame"))
+		info.videoResolution = strings.TrimSpace(gjson.GetBytes(body, "video_resolution").String())
+		info.videoSeconds = firstNonEmpty(strings.TrimSpace(gjson.GetBytes(body, "duration_seconds").String()), strings.TrimSpace(gjson.GetBytes(body, "duration").String()))
+	}
 	appendReferenceImageURLs := func(value gjson.Result) {
 		if !value.Exists() {
 			return
@@ -262,6 +281,13 @@ func parseGrokMediaMultipartRequest(contentType string, body []byte, info *GrokM
 		fileName := strings.TrimSpace(part.FileName())
 		partContentType := strings.TrimSpace(part.Header.Get("Content-Type"))
 		if fileName != "" {
+			// Generic multipart clients label files as binary. Resolve known
+			// images here so moderation and forwarding see the same MIME type.
+			if strings.EqualFold(partContentType, "application/octet-stream") {
+				if detected := sniffWokeyGrokImageEditContentType(data); detected != "" {
+					partContentType = detected
+				}
+			}
 			upload := OpenAIImagesUpload{
 				FieldName:   name,
 				FileName:    fileName,
@@ -272,7 +298,7 @@ func parseGrokMediaMultipartRequest(contentType string, body []byte, info *GrokM
 				info.MaskUpload = &upload
 				continue
 			}
-			if name == "image" || strings.HasPrefix(name, "image[") {
+			if name == "image" || strings.HasPrefix(name, "image[") || name == "first_frame" || name == "last_frame" {
 				info.Uploads = append(info.Uploads, upload)
 			}
 			continue
@@ -290,6 +316,10 @@ func parseGrokMediaMultipartRequest(contentType string, body []byte, info *GrokM
 			info.AspectRatio = value
 		case "resolution":
 			assignGrokMediaResolution(value, info)
+		case "video_resolution":
+			info.videoResolution = value
+		case "duration_seconds":
+			info.videoSeconds = value
 		case "duration":
 			if duration, err := strconv.Atoi(value); err == nil {
 				info.DurationSeconds = duration
@@ -714,7 +744,11 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 		return nil, err
 	}
 	if shouldValidateGrokVideoGenerationRequest(account, endpoint) {
-		if err := ValidateGrokVideoGenerationRequest(contentType, body); err != nil {
+		limit := grokMediaMaxVideoReferenceImages
+		if isWokeyVideoGeneration(account, endpoint) && gjson.ValidBytes(body) && gjson.GetBytes(body, "model").String() == "grok-imagine-video-1.5" {
+			limit = wokeyVideoMultimodalReferenceMaxCount
+		}
+		if err := validateGrokVideoReferences(contentType, body, limit); err != nil {
 			return nil, err
 		}
 	}
@@ -743,7 +777,7 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 		return nil, err
 	}
 	requestInfo := ParseGrokMediaRequest(contentType, body)
-	if isWokeyVideoGeneration(account, endpoint) {
+	if isWokeyVideoGeneration(account, endpoint) && !grokVideo15Model(requestInfo.Model) {
 		requestInfo.Resolution = wokeyVideoBillingResolution(billingRequestBody, requestInfo.Resolution)
 	}
 	upstreamModel := requestInfo.Model
@@ -778,7 +812,31 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 			return nil, err
 		}
 	}
-	body, contentType, err = sanitizeGrokMediaForwardBody(endpoint, body, contentType)
+	if (endpoint == GrokMediaEndpointImagesGenerations || endpoint == GrokMediaEndpointImagesEdits) &&
+		upstreamModel == "grok-imagine-image-2.0" && isWokeyGrokImageAccount(account) {
+		if endpoint == GrokMediaEndpointImagesGenerations && !gjson.ValidBytes(body) {
+			if len(requestInfo.Uploads)+len(requestInfo.InputImageURLs) != 0 || requestInfo.MaskUpload != nil || requestInfo.MaskImageURL != "" {
+				return nil, wokeyGrokImageEditInputErrorf("带参考图请使用图片编辑接口")
+			}
+			fields, formErr := wokeyGrokImageEditMultipartScalarFields(body, contentType)
+			if formErr != nil {
+				return nil, formErr
+			}
+			body, err = json.Marshal(fields)
+			if err != nil {
+				return nil, err
+			}
+			contentType = "application/json"
+		}
+		body, err = wokeyGrokImageGeometry(body)
+		if err == nil {
+			requestInfo.Size = gjson.GetBytes(body, "size").String()
+			requestInfo.SizeTier = NormalizeImageBillingTierOrDefault(requestInfo.Size)
+			requestInfo.ImageResolution = ""
+		}
+	} else {
+		body, contentType, err = sanitizeGrokMediaForwardBody(endpoint, body, contentType)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -880,6 +938,9 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 	}
 	writeGrokMediaResponse(c, resp, respBody, s.responseHeaderFilter)
 	usage := grokMediaUsageFromResponse(endpoint, requestInfo, usageBody)
+	if usage.VideoCount > 0 && account.UsesWokeyVideoMultipart() {
+		usage.VideoResolution = wokeyCompletionResolution(usageBody)
+	}
 	resultModel := requestModel
 	resultBillingModel := requestModel
 	if endpoint == GrokMediaEndpointVideoStatus {
@@ -1066,6 +1127,9 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 		result.UpstreamModel = billed.UpstreamModel
 		result.VideoCount = billed.VideoCount
 		result.VideoResolution = billed.VideoResolution
+		if account.UsesWokeyVideoMultipart() {
+			result.VideoResolution = wokeyCompletionResolution(billingStatusBody)
+		}
 		result.VideoDurationSeconds = billed.VideoDurationSeconds
 	}
 	return result, nil

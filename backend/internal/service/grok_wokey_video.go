@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,7 +28,7 @@ import (
 const (
 	wokeyVideoReferenceImageMaxBytes      = 8 << 20
 	wokeyVideoReferenceImageMaxCount      = 4
-	wokeyVideoMultimodalReferenceMaxCount = 7
+	wokeyVideoMultimodalReferenceMaxCount = 14
 	grokMediaMaxVideoReferenceImages      = 7
 )
 
@@ -55,11 +56,8 @@ func normalizeWokeyVideoStatusForBilling(statusBody []byte) []byte {
 		return statusBody
 	}
 	status := strings.TrimSpace(gjson.GetBytes(statusBody, "status").String())
-	videoURL := strings.TrimSpace(gjson.GetBytes(statusBody, "video_url").String())
-	if videoURL == "" {
-		videoURL = strings.TrimSpace(gjson.GetBytes(statusBody, "content_url").String())
-	}
-	if !strings.EqualFold(status, "completed") || videoURL == "" {
+	videoURL := firstNonEmpty(gjson.GetBytes(statusBody, "video.url").String(), gjson.GetBytes(statusBody, "video_url").String(), gjson.GetBytes(statusBody, "content_url").String())
+	if (!strings.EqualFold(status, "completed") && !strings.EqualFold(status, "done")) || strings.TrimSpace(videoURL) == "" {
 		return statusBody
 	}
 	out, err := sjson.SetBytes(statusBody, "status", "done")
@@ -72,7 +70,28 @@ func normalizeWokeyVideoStatusForBilling(statusBody []byte) []byte {
 			return statusBody
 		}
 	}
+	if v := gjson.GetBytes(out, "video.duration"); v.Type != gjson.Number || v.Float() <= 0 {
+		for _, field := range []string{"video.duration", "duration_seconds", "duration"} {
+			if seconds, e := strconv.Atoi(gjson.GetBytes(out, field).String()); e == nil && seconds > 0 && seconds <= VideoBillingMaxDurationSeconds {
+				if next, e := sjson.SetBytes(out, "video.duration", seconds); e == nil {
+					out = next
+				}
+				break
+			}
+		}
+	}
 	return out
+}
+
+// Keep completion fields on the billing path only. Missing/unknown values
+// must fall back to the creation snapshot, not the cheapest SKU.
+func wokeyCompletionResolution(body []byte) string {
+	for _, field := range []string{"video.resolution", "video_resolution", "resolution"} {
+		if res, ok := LookupVideoBillingResolution(gjson.GetBytes(body, field).String()); ok {
+			return res
+		}
+	}
+	return ""
 }
 
 func grokMediaSignedVideoContentURLForAccount(account *Account, body []byte, requestID string) (string, error) {
@@ -83,6 +102,10 @@ func grokMediaSignedVideoContentURLForAccount(account *Account, body []byte, req
 }
 
 func ValidateGrokVideoGenerationRequest(contentType string, body []byte) error {
+	return validateGrokVideoReferences(contentType, body, grokMediaMaxVideoReferenceImages)
+}
+
+func validateGrokVideoReferences(contentType string, body []byte, limit int) error {
 	if !gjson.ValidBytes(body) {
 		return nil
 	}
@@ -101,8 +124,8 @@ func ValidateGrokVideoGenerationRequest(contentType string, body []byte) error {
 		return &GrokVideoInputValidationError{Message: "reference_to_video validation: reference_images must be a non-empty JSON array"}
 	}
 	items := references.Array()
-	if len(items) > grokMediaMaxVideoReferenceImages {
-		return &GrokVideoInputValidationError{Message: fmt.Sprintf("reference_to_video validation: reference_images accepts at most %d images", grokMediaMaxVideoReferenceImages)}
+	if len(items) > limit {
+		return &GrokVideoInputValidationError{Message: fmt.Sprintf("reference_to_video validation: reference_images accepts at most %d images", limit)}
 	}
 	for index, item := range items {
 		if !item.IsObject() {
@@ -142,7 +165,7 @@ func (r GrokMediaRequestInfo) HasReferenceImages() bool {
 	return len(r.ReferenceImageURLs) > 0
 }
 
-func normalizeWokeyVideoForwardBody(body []byte, contentType string, info GrokMediaRequestInfo) ([]byte, string, error) {
+func normalizeLegacyWokeyVideoBody(body []byte, contentType string, info GrokMediaRequestInfo) ([]byte, string, error) {
 	if !gjson.ValidBytes(body) {
 		return body, contentType, nil
 	}
@@ -206,6 +229,227 @@ func normalizeWokeyVideoForwardBody(body []byte, contentType string, info GrokMe
 	return out, contentType, nil
 }
 
+func normalizeWokeyVideoForwardBody(body []byte, contentType string, info GrokMediaRequestInfo) ([]byte, string, error) {
+	if !grokVideo15Model(info.Model) {
+		return normalizeLegacyWokeyVideoBody(body, contentType, info)
+	}
+	// JSON and file uploads must leave through the same mode and SKU rules.
+	if !gjson.ValidBytes(body) {
+		return normalizeWokeyVideoForm(body, contentType, info)
+	}
+	for _, unsupported := range []string{"mask", "mask_image_url", "image_url"} {
+		if gjson.GetBytes(body, unsupported).Exists() {
+			return nil, "", videoInputError("请通过 image、images、reference_images 或首尾帧字段提供图片")
+		}
+	}
+	first, last := gjson.GetBytes(body, "first_frame"), gjson.GetBytes(body, "last_frame")
+	if first.Exists() || last.Exists() {
+		if gjson.GetBytes(body, "image").Exists() || gjson.GetBytes(body, "images").Exists() || info.HasReferenceImages() {
+			return nil, "", videoInputError("首尾帧不能和其他参考图混用")
+		}
+		if extractGrokMediaImageURL(first) == "" || last.Exists() && extractGrokMediaImageURL(last) == "" {
+			return nil, "", videoInputError("请提供有效的首帧和尾帧地址")
+		}
+	}
+	if gjson.GetBytes(body, "image").Exists() && gjson.GetBytes(body, "images").Exists() {
+		return nil, "", videoInputError("image 和 images 只能使用一项")
+	}
+	for _, field := range []string{"image", "images"} {
+		if v := gjson.GetBytes(body, field); v.Exists() {
+			if count := len(v.Array()); count == 0 || count != len(info.InputImageURLs) {
+				return nil, "", videoInputError("请为每张参考图提供有效地址")
+			}
+		}
+	}
+	fields := make(map[string]string)
+	for _, name := range wokeyVideoFieldNames {
+		fields[name] = strings.TrimSpace(gjson.GetBytes(body, name).String())
+	}
+	if err := mapWokeyVideoFields(fields, info.Model, len(info.InputImageURLs), info.HasReferenceImages(), first.Exists(), last.Exists()); err != nil {
+		return nil, "", err
+	}
+	// Keep video prompts and image data intact. Only rewrite the small control fields.
+	var err error
+	for _, name := range wokeyVideoFieldNames {
+		if value, ok := fields[name]; ok {
+			if name == "duration" {
+				n, _ := strconv.Atoi(value)
+				body, err = sjson.SetBytes(body, name, n)
+			} else {
+				body, err = sjson.SetBytes(body, name, value)
+			}
+		} else if gjson.GetBytes(body, name).Exists() {
+			body, err = sjson.DeleteBytes(body, name)
+		}
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	return body, contentType, nil
+}
+
+var wokeyVideoFieldNames = []string{"ratio", "aspect_ratio", "video_resolution", "resolution", "duration_seconds", "duration", "mode"}
+
+func videoInputError(msg string) error { return &GrokVideoInputValidationError{Message: msg} }
+
+func grokVideo15Model(model string) bool {
+	return model == "grok-imagine-video-1.5" || model == "grok-imagine-video-1.5-lite"
+}
+
+func mapWokeyVideoFields(fields map[string]string, model string, count int, references, first, frames bool) error {
+	ratio := firstNonEmpty(fields["ratio"], fields["aspect_ratio"], "16:9")
+	res := firstNonEmpty(fields["video_resolution"], fields["resolution"], VideoBillingResolution480P)
+	res, ok := LookupVideoBillingResolution(res)
+	if !ok {
+		return videoInputError("视频分辨率仅支持 480p、720p 或 1080p")
+	}
+	duration := firstNonEmpty(fields["duration_seconds"], fields["duration"], strconv.Itoa(VideoBillingDefaultDurationSeconds))
+	sec, err := strconv.Atoi(duration)
+	if err != nil || sec < VideoBillingMinDurationSeconds || sec > VideoBillingMaxDurationSeconds {
+		return videoInputError("视频时长必须为 1–15 秒整数")
+	}
+	if fields["duration_seconds"] != "" && fields["duration"] != "" && fields["duration_seconds"] != fields["duration"] {
+		return videoInputError("duration 和 duration_seconds 不一致")
+	}
+	mode := fields["mode"]
+	if references && mode != "" && mode != "multimodal_reference" {
+		return videoInputError("reference_images requires mode=multimodal_reference")
+	}
+	if first && !frames && mode != "" && mode != "image_to_video" {
+		return videoInputError("单独的首帧仅支持 image_to_video 模式")
+	}
+	if frames && mode != "" && mode != "first_last_frames" {
+		return videoInputError("首尾帧要求 first_last_frames 模式")
+	}
+	if mode == "" {
+		switch {
+		case frames:
+			mode = "first_last_frames"
+		case references || count > 1:
+			mode = "multimodal_reference"
+		case count == 1:
+			mode = "image_to_video"
+		default:
+			mode = "text_to_video"
+		}
+	}
+	switch ratio {
+	case "1:1", "9:16", "16:9", "4:3", "3:4", "2:3", "3:2":
+	default:
+		return videoInputError("Grok Video 1.5 支持 1:1、9:16、16:9、4:3、3:4、2:3、3:2")
+	}
+	switch mode {
+	case "text_to_video":
+		if count != 0 {
+			return videoInputError("文生视频不能带参考图")
+		}
+	case "image_to_video":
+		if count != 1 {
+			return videoInputError("单图视频需要恰好一张首帧图")
+		}
+	case "first_last_frames", "multimodal_reference":
+		if strings.HasSuffix(model, "-lite") {
+			return videoInputError("Grok Video 1.5 Lite 仅支持文生视频和单图视频")
+		}
+		if res == VideoBillingResolution1080P {
+			return videoInputError("多参考图和首尾帧仅支持 480p 或 720p，请选择分辨率后再提交")
+		}
+		if mode == "first_last_frames" && count != 2 {
+			return videoInputError("首尾帧需要恰好两张图")
+		}
+		if count == 0 || count > wokeyVideoMultimodalReferenceMaxCount {
+			return videoInputError("多参考图模式需要 1–14 张图片")
+		}
+	default:
+		return videoInputError("此 Grok 视频模式不受支持")
+	}
+	delete(fields, "duration_seconds")
+	delete(fields, "aspect_ratio")
+	delete(fields, "resolution")
+	fields["duration"], fields["video_resolution"], fields["ratio"], fields["mode"] = strconv.Itoa(sec), res, ratio, mode
+	return nil
+}
+
+func normalizeWokeyVideoForm(body []byte, ct string, info GrokMediaRequestInfo) ([]byte, string, error) {
+	kind, params, err := mime.ParseMediaType(ct)
+	if err != nil || kind != "multipart/form-data" || params["boundary"] == "" {
+		return nil, "", videoInputError("视频请求需要 JSON 或 multipart 表单")
+	}
+	reader := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+	fields := map[string]string{}
+	var images []wokeyVideoReferenceImage
+	var first, last bool
+	for {
+		p, err := reader.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, "", videoInputError("无法读取视频表单")
+		}
+		key := p.FormName()
+		if p.FileName() == "" {
+			if _, ok := fields[key]; ok || isWokeyVideoImageField(key) || strings.HasPrefix(key, "image[") {
+				return nil, "", videoInputError("表单字段重复或图片未使用文件上传")
+			}
+			data, e := io.ReadAll(p)
+			if e != nil {
+				return nil, "", videoInputError("无法读取视频字段")
+			}
+			fields[key] = string(data)
+			continue
+		}
+		if len(images) >= len(info.Uploads) || key != info.Uploads[len(images)].FieldName {
+			return nil, "", videoInputError("不支持的参考图字段")
+		}
+		u := info.Uploads[len(images)]
+		if len(u.Data) == 0 || len(u.Data) > wokeyVideoReferenceImageMaxBytes {
+			return nil, "", videoInputError("每张视频参考图须非空且不超过 8 MB")
+		}
+		if key == "first_frame" || key == "last_frame" {
+			if (len(images) > 0 && !first && !last) || (key == "first_frame" && first) || (key == "last_frame" && last) {
+				return nil, "", videoInputError("首尾帧不能重复或混用")
+			}
+			if key == "first_frame" {
+				first = true
+			} else {
+				last = true
+			}
+		} else if first || last {
+			return nil, "", videoInputError("首尾帧不能和其他图片混用")
+		}
+		mimeType := firstWokeyImageContentType(u.ContentType, u.Data)
+		if mimeType == "" {
+			return nil, "", videoInputError("视频参考图需要有效的图片格式")
+		}
+		images = append(images, wokeyVideoReferenceImage{Data: u.Data, ContentType: mimeType, FileName: u.FileName})
+	}
+	if last && !first {
+		return nil, "", videoInputError("尾帧缺少首帧")
+	}
+	if first && last && info.Uploads[0].FieldName == "last_frame" {
+		images[0], images[1] = images[1], images[0]
+	}
+	for _, key := range wokeyVideoFieldNames {
+		fields[key] = strings.TrimSpace(fields[key])
+	}
+	if err := mapWokeyVideoFields(fields, info.Model, len(images), false, first, last); err != nil {
+		return nil, "", err
+	}
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(images) == 0 {
+		seconds, _ := strconv.Atoi(fields["duration"])
+		out, err = sjson.SetBytes(out, "duration", seconds)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	return buildWokeyVideoMultipartBody(out, images)
+}
+
 func prepareWokeyVideoImageMultipartBody(
 	ctx context.Context,
 	body []byte,
@@ -218,9 +462,14 @@ func prepareWokeyVideoImageMultipartBody(
 	imageURLs := info.InputImageURLs
 	maxImages := wokeyVideoReferenceImageMaxCount
 	mode := "image_to_video"
-	if info.HasReferenceImages() {
-		imageURLs = info.ReferenceImageURLs
-		maxImages = wokeyVideoMultimodalReferenceMaxCount
+	if info.HasReferenceImages() || (grokVideo15Model(info.Model) && gjson.GetBytes(body, "mode").String() == "multimodal_reference") {
+		if info.HasReferenceImages() {
+			imageURLs = info.ReferenceImageURLs
+		}
+		maxImages = grokMediaMaxVideoReferenceImages
+		if info.Model == "grok-imagine-video-1.5" {
+			maxImages = wokeyVideoMultimodalReferenceMaxCount
+		}
 		mode = "multimodal_reference"
 	}
 	if len(imageURLs) == 0 {
@@ -278,13 +527,20 @@ func buildWokeyVideoMultipartBody(body []byte, images []wokeyVideoReferenceImage
 		}
 	}
 
-	for _, image := range images {
+	for i, image := range images {
 		if len(image.Data) == 0 {
 			return nil, "", errors.New("wokey reference image is empty")
 		}
 		filename := safeWokeyVideoFileName(image.FileName, image.ContentType)
 		header := make(textproto.MIMEHeader)
-		header.Set("Content-Disposition", fmt.Sprintf(`form-data; name=%q; filename=%q`, "image[]", filename))
+		key := "image[]"
+		if gjson.GetBytes(body, "mode").String() == "first_last_frames" {
+			if len(images) != 2 {
+				return nil, "", videoInputError("首尾帧需要恰好两张图")
+			}
+			key = []string{"first_frame", "last_frame"}[i]
+		}
+		header.Set("Content-Disposition", fmt.Sprintf(`form-data; name=%q; filename=%q`, key, filename))
 		header.Set("Content-Type", image.ContentType)
 		part, err := writer.CreatePart(header)
 		if err != nil {
@@ -302,7 +558,7 @@ func buildWokeyVideoMultipartBody(body []byte, images []wokeyVideoReferenceImage
 
 func isWokeyVideoImageField(key string) bool {
 	switch strings.TrimSpace(key) {
-	case "image", "images", "reference_images", "mask", "image_url", "mask_image_url":
+	case "image", "images", "reference_images", "mask", "image_url", "mask_image_url", "first_frame", "last_frame":
 		return true
 	default:
 		return false

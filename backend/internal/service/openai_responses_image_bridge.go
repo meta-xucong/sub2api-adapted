@@ -141,9 +141,9 @@ func BuildOpenAIResponsesImageBridgeRequest(body []byte) ([]byte, *OpenAIImagesR
 		}
 	}
 
-	prompt, imageURLs, hasFileID := collectResponsesImageInputs(gjson.GetBytes(body, "input"))
-	if hasFileID {
-		return nil, nil, fmt.Errorf("responses input_image file_id is not supported by the Images API bridge")
+	prompt, imageURLs, inputErr := collectResponsesImageInputs(gjson.GetBytes(body, "input"))
+	if inputErr != nil {
+		return nil, nil, inputErr
 	}
 	if prompt == "" {
 		prompt = strings.TrimSpace(gjson.GetBytes(body, "instructions").String())
@@ -164,6 +164,14 @@ func BuildOpenAIResponsesImageBridgeRequest(body []byte) ([]byte, *OpenAIImagesR
 		endpoint = openAIImagesEditsEndpoint
 	}
 
+	if tool.Get("input_image_mask.file_id").Exists() {
+		return nil, nil, fmt.Errorf("input_image_mask.file_id is not supported by the Images API bridge (use input_image_mask.image_url)")
+	}
+	if mask := tool.Get("input_image_mask"); mask.Exists() && mask.Type != gjson.Null {
+		if url := mask.Get("image_url"); url.Type != gjson.String || strings.TrimSpace(url.String()) == "" || len(imageURLs) == 0 {
+			return nil, nil, fmt.Errorf("input_image_mask requires an input image and a nonempty image_url")
+		}
+	}
 	payload := map[string]any{
 		"model":           model,
 		"prompt":          prompt,
@@ -174,6 +182,14 @@ func BuildOpenAIResponsesImageBridgeRequest(body []byte) ([]byte, *OpenAIImagesR
 		if value := strings.TrimSpace(tool.Get(field).String()); value != "" {
 			payload[field] = value
 		}
+	}
+	if _, ok := payload["size"]; !ok {
+		if size := strings.TrimSpace(gjson.GetBytes(body, "size").String()); size != "" {
+			payload["size"] = size
+		}
+	}
+	if _, explicit := payload["size"]; !explicit && (tool.Get("aspect_ratio").Exists() || tool.Get("resolution").Exists()) {
+		return nil, nil, fmt.Errorf("GPT Image 请用 image_generation.size 指定像素尺寸，例如 1152x2048")
 	}
 	if value := tool.Get("output_compression"); value.Exists() && value.Type == gjson.Number {
 		payload["output_compression"] = value.Int()
@@ -224,10 +240,10 @@ func positiveIntOrDefault(value, fallback int) int {
 	return fallback
 }
 
-func collectResponsesImageInputs(value gjson.Result) (string, []string, bool) {
+func collectResponsesImageInputs(value gjson.Result) (string, []string, error) {
 	var prompt strings.Builder
 	images := make([]string, 0, 2)
-	hasFileID := false
+	var inputErr error
 	var walk func(gjson.Result)
 	walk = func(current gjson.Result) {
 		if current.IsArray() {
@@ -247,11 +263,14 @@ func collectResponsesImageInputs(value gjson.Result) (string, []string, bool) {
 		case "input_text":
 			appendResponsesImageText(&prompt, current.Get("text").String())
 		case "input_image":
-			if imageURL := strings.TrimSpace(current.Get("image_url").String()); imageURL != "" {
-				images = append(images, imageURL)
-			}
-			if current.Get("file_id").Exists() {
-				hasFileID = true
+			url := current.Get("image_url")
+			switch {
+			case current.Get("file_id").Exists():
+				inputErr = fmt.Errorf("responses input_image file_id is not supported by the Images API bridge")
+			case url.Type != gjson.String || strings.TrimSpace(url.String()) == "":
+				inputErr = fmt.Errorf("each input_image requires a nonempty image_url")
+			default:
+				images = append(images, strings.TrimSpace(url.String()))
 			}
 		case "message":
 			walk(current.Get("content"))
@@ -262,7 +281,7 @@ func collectResponsesImageInputs(value gjson.Result) (string, []string, bool) {
 		}
 	}
 	walk(value)
-	return strings.TrimSpace(prompt.String()), images, hasFileID
+	return strings.TrimSpace(prompt.String()), images, inputErr
 }
 
 func appendResponsesImageText(prompt *strings.Builder, value string) {
@@ -389,6 +408,20 @@ func writeResponsesImageBridgeError(c *gin.Context, requestBody []byte, message 
 	return nil
 }
 
+type imageResponseOptions struct {
+	Size         any `json:"size"`
+	Quality      any `json:"quality"`
+	Background   any `json:"background"`
+	OutputFormat any `json:"output_format"`
+}
+
+// Ignore unsupported metadata shapes without losing an already generated image.
+func returnedImageOption(item, root any) string {
+	a, _ := item.(string)
+	b, _ := root.(string)
+	return firstNonEmpty(strings.TrimSpace(a), strings.TrimSpace(b))
+}
+
 func writeResponsesImageBridgeResponse(c *gin.Context, requestBody, imageBody []byte, preserveStreaming ...bool) error {
 	var imageResponse struct {
 		Created int64 `json:"created"`
@@ -396,7 +429,9 @@ func writeResponsesImageBridgeResponse(c *gin.Context, requestBody, imageBody []
 			B64JSON       string `json:"b64_json"`
 			URL           string `json:"url"`
 			RevisedPrompt string `json:"revised_prompt"`
+			imageResponseOptions
 		} `json:"data"`
+		imageResponseOptions
 	}
 	if err := json.Unmarshal(imageBody, &imageResponse); err != nil {
 		return fmt.Errorf("%w: parse Images API response failed", ErrOpenAIImageGenerationOutputMissing)
@@ -429,8 +464,17 @@ func writeResponsesImageBridgeResponse(c *gin.Context, requestBody, imageBody []
 			"result":         result,
 			"revised_prompt": image.RevisedPrompt,
 		}
-		for _, field := range []string{"model", "size", "quality", "background", "output_format"} {
-			if value := responsesImageToolField(requestBody, field); value != "" {
+		// A request is not evidence of the delivered dimensions or quality.
+		if model := responsesImageToolField(requestBody, "model"); model != "" {
+			item["model"] = model
+		}
+		for field, value := range map[string]string{
+			"size":          returnedImageOption(image.Size, imageResponse.Size),
+			"quality":       returnedImageOption(image.Quality, imageResponse.Quality),
+			"background":    returnedImageOption(image.Background, imageResponse.Background),
+			"output_format": returnedImageOption(image.OutputFormat, imageResponse.OutputFormat),
+		} {
+			if value != "" {
 				item[field] = value
 			}
 		}
