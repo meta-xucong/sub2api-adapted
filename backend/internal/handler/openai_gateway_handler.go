@@ -735,6 +735,13 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// 生图意图只影响能力路由与图片计费，不关门：混合 /v1/responses 请求的
 	// token 计费部分仍受利润门保护，独立图片/视频端点才在门外。
 	pricingCtx, pricingAt := h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
+	if !responsesImageBridge && !compactScheduling && !legacyCompact {
+		if audioCtx, ok := service.WithAstraAudioRouting(pricingCtx, apiKey.GroupID, requestPlatform, forwardModel, body); ok {
+			pricingCtx = audioCtx
+			requiredCapability = service.OpenAIEndpointCapabilityResponses
+			sessionHash = "" // Do not replace a text session's sticky assignment.
+		}
+	}
 	c.Request = c.Request.WithContext(pricingCtx)
 	firstOutputBudget := time.Duration(0)
 	budgetEligible := reqStream && requestPlatform == service.PlatformOpenAI && !imageIntent && !responsesImageBridge && !compactScheduling && !needsResponses
@@ -2940,6 +2947,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	// 建连时刻只用于选号/准入，不作为任何 turn 的计费定价时刻。
 	wsPricingCtx, _ := h.gatewayService.WithOpenAIRequestPricingContext(ctx, apiKey.GroupID)
 	ctx = wsPricingCtx
+	if audioCtx, ok := service.WithAstraAudioRouting(ctx, apiKey.GroupID, requestPlatform, wsForwardModel, firstMessage); ok {
+		ctx = audioCtx
+		requiredCapability = service.OpenAIEndpointCapabilityResponses
+		sessionHash = ""
+		previousResponseCanMove = false
+	}
 
 	for {
 		if ctx.Err() != nil {

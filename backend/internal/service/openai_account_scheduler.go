@@ -2575,6 +2575,9 @@ func (s *OpenAIGatewayService) selectAccountWithScheduler(
 		}
 	}
 	selectWithModelRoutingFallback := func(selectionCtx context.Context) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+		if audio, _ := selectionCtx.Value(astraAudioRouteKey{}).(bool); audio {
+			return selectAstraAudioAccount(selectionCtx, previousResponseID, selectOnce)
+		}
 		routingAccountIDs := CompositeOpenAIRoutingAccountIDsFromContext(selectionCtx)
 		selection, decision, err := selectOnce(selectionCtx)
 		if len(routingAccountIDs) == 0 || (err == nil && selection != nil && selection.Account != nil) {

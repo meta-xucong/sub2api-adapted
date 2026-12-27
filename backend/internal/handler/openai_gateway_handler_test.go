@@ -1930,6 +1930,7 @@ func newOpenAIWSHandlerTestServer(t *testing.T, h *OpenAIGatewayHandler, subject
 }
 
 type openAIResponsesWSUsageLogCase struct {
+	requestGroupID         int64
 	simpleModeRejectAtRead int64
 	compositeResolver      *service.CompositeRouteResolver
 	additionalAccountIDs   []int64
@@ -2956,6 +2957,9 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 	defer upstreamServer.Close()
 
 	groupID := int64(4201)
+	if tc.requestGroupID != 0 {
+		groupID = tc.requestGroupID
+	}
 	account := service.Account{
 		ID:          9901,
 		Name:        "openai-ws-passthrough-usage-e2e",
