@@ -950,6 +950,7 @@ func (s *RateLimitService) GeminiCooldown(ctx context.Context, account *Account)
 // handleAuthError 处理认证类错误(401/403)，停止账号调度
 func (s *RateLimitService) handleAuthError(ctx context.Context, account *Account, errorMsg string) {
 	s.notifyAccountSchedulingBlocked(account, time.Time{}, "auth_error")
+	ctx = withAuthFailureModel(ctx, account, tempUnschedulableModel(ctx, nil))
 	if err := s.accountRepo.SetError(ctx, account.ID, errorMsg); err != nil {
 		slog.Warn("account_set_error_failed", "account_id", account.ID, "error", err)
 		return
@@ -2177,7 +2178,10 @@ func (s *RateLimitService) RecoverAccountState(ctx context.Context, accountID in
 
 // RecoverAccountAfterSuccessfulTest 将一次成功测试视为正常请求，
 // 按需恢复 error / rate-limit / overload / temp-unsched / model-rate-limit 等运行时状态。
-func (s *RateLimitService) RecoverAccountAfterSuccessfulTest(ctx context.Context, accountID int64) (*SuccessfulTestRecoveryResult, error) {
+func (s *RateLimitService) RecoverAccountAfterSuccessfulTest(ctx context.Context, accountID int64, probe ...*AccountModelProbe) (*SuccessfulTestRecoveryResult, error) {
+	if len(probe) > 0 && probe[0] != nil && probe[0].paused {
+		return s.resumeModelProbe(ctx, accountID, probe[0])
+	}
 	return s.RecoverAccountState(ctx, accountID, AccountRecoveryOptions{})
 }
 

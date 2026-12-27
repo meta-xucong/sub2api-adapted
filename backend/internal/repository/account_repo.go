@@ -1500,12 +1500,17 @@ func (r *accountRepository) BatchUpdateLastUsed(ctx context.Context, updates map
 }
 
 func (r *accountRepository) SetError(ctx context.Context, id int64, errorMsg string) error {
-	_, err := r.client.Account.Update().
-		Where(dbaccount.IDEQ(id), dbaccount.StatusIn(service.StatusActive, service.StatusError)).
-		SetStatus(service.StatusError).
-		SetErrorMessage(errorMsg).
-		SetSchedulable(false).
-		Save(ctx)
+	var err error
+	if model := service.AutoResumeModel(ctx); model != "" {
+		_, err = r.sql.ExecContext(ctx, setAccountErrorSQL, id, errorMsg, model)
+	} else {
+		_, err = r.client.Account.Update().
+			Where(dbaccount.IDEQ(id), dbaccount.StatusIn(service.StatusActive, service.StatusError)).
+			SetStatus(service.StatusError).
+			SetErrorMessage(errorMsg).
+			SetSchedulable(false).
+			Save(ctx)
+	}
 	if err != nil {
 		return err
 	}
@@ -2767,10 +2772,7 @@ func (r *accountRepository) UpdateSessionWindowEnd(ctx context.Context, id int64
 }
 
 func (r *accountRepository) SetSchedulable(ctx context.Context, id int64, schedulable bool) error {
-	_, err := r.client.Account.Update().
-		Where(dbaccount.IDEQ(id)).
-		SetSchedulable(schedulable).
-		Save(ctx)
+	_, err := r.sql.ExecContext(ctx, setAccountSchedulingSQL, id, schedulable)
 	if err != nil {
 		return err
 	}
@@ -3157,7 +3159,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		idx++
 	}
 	if updates.Schedulable != nil {
-		setClauses = append(setClauses, "schedulable = $"+itoa(idx))
+		setClauses = append(setClauses, "schedulable = $"+itoa(idx), "auto_resume_model = NULL")
 		args = append(args, *updates.Schedulable)
 		idx++
 	}

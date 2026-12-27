@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"testing"
+	"time"
 
 	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
@@ -43,4 +44,23 @@ func TestProbeAccountErrorWritesPreserveManualShutdown(t *testing.T) {
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
+}
+
+func TestModelRecoveryManualStopInvalidatesPendingTest(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	repo := newAccountRepositoryWithSQL(client, db, nil)
+	revision := time.Now()
+	mock.ExpectExec("UPDATE accounts SET schedulable = .*auto_resume_model = NULL").
+		WithArgs(int64(24), false).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("INSERT INTO scheduler_outbox").WillReturnResult(sqlmock.NewResult(0, 1))
+	require.NoError(t, repo.SetSchedulable(context.Background(), 24, false))
+	mock.ExpectExec("UPDATE accounts SET status='active'.*WHERE id=.*auto_resume_model=.*updated_at=.*NOT schedulable").
+		WithArgs(int64(24), "gpt-6.3-astra", revision).WillReturnResult(sqlmock.NewResult(0, 0))
+	resumed, err := repo.ResumeTestedAccount(context.Background(), 24, "gpt-6.3-astra", revision)
+	require.NoError(t, err)
+	require.False(t, resumed)
+	require.NoError(t, mock.ExpectationsWereMet())
 }
