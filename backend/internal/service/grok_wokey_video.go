@@ -184,11 +184,23 @@ func normalizeWokeyVideoForwardBody(body []byte, contentType string, info GrokMe
 			return nil, "", fmt.Errorf("set Wokey video mode: %w", err)
 		}
 	}
-	if !gjson.GetBytes(out, "ratio").Exists() {
+	// Wokey reads ratio. Prefer its native field and send only one aspect ratio.
+	if strings.TrimSpace(gjson.GetBytes(out, "ratio").String()) == "" {
+		ratio := info.AspectRatio
+		if ratio == "" {
+			ratio = "16:9"
+		}
 		var err error
-		out, err = sjson.SetBytes(out, "ratio", "16:9")
+		out, err = sjson.SetBytes(out, "ratio", ratio)
 		if err != nil {
 			return nil, "", fmt.Errorf("set Wokey video ratio: %w", err)
+		}
+	}
+	if gjson.GetBytes(out, "aspect_ratio").Exists() {
+		var err error
+		out, err = sjson.DeleteBytes(out, "aspect_ratio")
+		if err != nil {
+			return nil, "", fmt.Errorf("remove Grok video aspect_ratio: %w", err)
 		}
 	}
 	return out, contentType, nil
