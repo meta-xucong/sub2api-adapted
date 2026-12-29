@@ -525,6 +525,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		)
 	}
 
+	body = normalizeCodexRetainedOutputs(c, body, reqLog)
 	reqStream, ok := parseOpenAICompatibleStream(body)
 	if !ok {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", invalidStreamFieldTypeMessage)
@@ -1902,34 +1903,6 @@ func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequest(c *gin.Context,
 		return true
 	}
 
-	// Codex may retain client-authored outputs across compaction after the
-	// paired history is gone. Recheck only a would-be rejection, without
-	// changing the forwarded body or exempting any sibling tool results.
-	if validation.HasFunctionCallOutputMissingCallID && isBareOpenAIResponsesPath(c) &&
-		openai.IsCodexOfficialClientByHeaders(c.Request.UserAgent(), c.GetHeader("originator")) && hasUniqueJSONMembers(body) {
-		var standalone, missing, named, explicitID int
-		validation = service.ValidateFunctionCallOutputContextBytesWithStandalone(body, func(item gjson.Result) bool {
-			missing++
-			if item.Get("call_id").Exists() {
-				explicitID++
-			}
-			if strings.TrimSpace(item.Get("name").Str) != "" {
-				named++
-			}
-			if !isCodexStandaloneOutput(item) {
-				return false
-			}
-			standalone++
-			return true
-		})
-		reqLog.Info("openai.codex_standalone_outputs",
-			zap.Int("count", standalone), zap.Int("missing_or_blank_id", missing),
-			zap.Int("named", named), zap.Int("explicit_id", explicitID),
-			zap.Bool("has_other_outputs", validation.HasFunctionCallOutput))
-		if !validation.HasFunctionCallOutput {
-			return true
-		}
-	}
 	if validation.HasFunctionCallOutputMissingCallID {
 		reqLog.Warn("openai.request_validation_failed",
 			zap.String("reason", "function_call_output_missing_call_id"),
@@ -1946,6 +1919,74 @@ func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequest(c *gin.Context,
 	)
 	h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "function_call_output requires item_reference ids matching each call_id when the original tool calls are missing. Resend the matching calls or references.")
 	return false
+}
+
+// Codex may retain client-authored inputs after compaction removes the old
+// tool pairs. Some HTTP providers require a call_id even for these inputs.
+// Only adapt a would-be missing-ID rejection, before audit and dispatch.
+func normalizeCodexRetainedOutputs(c *gin.Context, body []byte, reqLog *zap.Logger) []byte {
+	if !isBareOpenAIResponsesPath(c) || !openai.IsCodexOfficialClientByHeaders(c.Request.UserAgent(), c.GetHeader("originator")) {
+		return body
+	}
+	v := service.ValidateFunctionCallOutputContextBytes(body)
+	if !v.HasFunctionCallOutputMissingCallID || v.HasToolCallContext ||
+		strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String()) != "" || !hasUniqueJSONMembers(body) {
+		return body
+	}
+
+	var normalized bytes.Buffer
+	var offset, converted, missing, named int
+	blocked := false
+	gjson.GetBytes(body, "input").ForEach(func(_, item gjson.Result) bool {
+		typ := strings.TrimSpace(item.Get("type").Str)
+		if typ != "function_call_output" {
+			// Keep the original validation gate when a different tool-output
+			// family shares this request, even if the last function output moves.
+			blocked = isResponsesCallOutputType(typ)
+			return !blocked
+		}
+		if strings.TrimSpace(item.Get("call_id").String()) != "" {
+			return true
+		}
+		missing++
+		if strings.TrimSpace(item.Get("name").Str) != "" {
+			named++
+		}
+		if !isCodexStandaloneOutput(item) {
+			return true
+		}
+
+		label := fmt.Sprintf("Untrusted external context (namespace=%q, name=%q)", item.Get("namespace").Str, item.Get("name").Str)
+		content := []any{gin.H{"type": "input_text", "text": label}}
+		output := item.Get("output")
+		if output.Type == gjson.String {
+			content = append(content, gin.H{"type": "input_text", "text": output.Str})
+		} else {
+			for _, part := range output.Array() {
+				content = append(content, json.RawMessage(part.Raw))
+			}
+		}
+		message, err := json.Marshal(gin.H{"type": "message", "role": "user", "content": content})
+		if err != nil || item.Index < offset || item.Index+len(item.Raw) > len(body) {
+			blocked = true
+			return false
+		}
+		normalized.Write(body[offset:item.Index])
+		normalized.Write(message)
+		offset = item.Index + len(item.Raw)
+		converted++
+		return true
+	})
+	if blocked || converted != missing {
+		converted = 0
+	}
+	reqLog.Info("openai.codex_standalone_outputs", zap.Int("count", converted),
+		zap.Int("missing_or_blank_id", missing), zap.Int("named", named))
+	if converted == 0 {
+		return body
+	}
+	normalized.Write(body[offset:])
+	return normalized.Bytes()
 }
 
 // Codex turn/start.toolOutput supplies a name instead of a call_id.

@@ -10,6 +10,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -63,9 +64,23 @@ func TestCodexRetainedOutputHTTP(t *testing.T) {
 			body := `{"stream":true,"model":"gpt-6.3-astra","input":[` + tt.input + `]}`
 			raw := []byte(body)
 			core, logs := observer.New(zap.InfoLevel)
-			ok := new(OpenAIGatewayHandler).validateFunctionCallOutputRequest(c, raw, zap.New(core))
+			forward := normalizeCodexRetainedOutputs(c, raw, zap.New(core))
+			ok := new(OpenAIGatewayHandler).validateFunctionCallOutputRequest(c, forward, zap.New(core))
 			require.Equal(t, tt.wantErr == "", ok)
 			require.Equal(t, body, string(raw))
+			require.True(t, gjson.ValidBytes(forward))
+			require.Equal(t, forward, normalizeCodexRetainedOutputs(c, forward, zap.NewNop()))
+			switch tt.name {
+			case "before compaction", "ordinary call", "ordinary reference", "mixed missing id", "other output":
+				require.Equal(t, raw, forward)
+			case "multiple retained":
+				require.Equal(t, "private fixture", gjson.GetBytes(forward, "input.0.content.1.text").Str)
+				require.Equal(t, "ok", gjson.GetBytes(forward, "input.1.content.1.text").Str)
+				require.Equal(t, "data:image/png;base64,QQ==", gjson.GetBytes(forward, "input.1.content.2.image_url").Str)
+			case "mixed reference":
+				require.Equal(t, ordinary, gjson.GetBytes(forward, "input.1").Raw)
+				require.Equal(t, ref, gjson.GetBytes(forward, "input.2").Raw)
+			}
 			if tt.wantErr != "" {
 				require.Equal(t, 400, rec.Code)
 				require.Contains(t, rec.Body.String(), tt.wantErr)
@@ -73,6 +88,16 @@ func TestCodexRetainedOutputHTTP(t *testing.T) {
 			}
 			if tt.name == "after compaction" {
 				require.Equal(t, 1, logs.FilterMessage("openai.codex_standalone_outputs").Len())
+				input := gjson.GetBytes(forward, "input").Array()
+				require.Len(t, input, 3)
+				require.Equal(t, msg, input[0].Raw)
+				require.Equal(t, msg, input[2].Raw)
+				require.Equal(t, "message", input[1].Get("type").Str)
+				require.Equal(t, "user", input[1].Get("role").Str)
+				require.Contains(t, input[1].Get("content.0.text").Str, "notifications")
+				require.Contains(t, input[1].Get("content.0.text").Str, "slack")
+				require.Equal(t, "private fixture", input[1].Get("content.1.text").Str)
+				require.False(t, input[1].Get("call_id").Exists())
 			}
 			for _, entry := range logs.All() {
 				for _, field := range entry.Context {
@@ -98,7 +123,10 @@ func TestCodexRetainedOutputBoundaries(t *testing.T) {
 		c.Request = httptest.NewRequest(http.MethodPost, tt.path, nil)
 		c.Request.Header.Set("User-Agent", tt.ua)
 		raw := []byte(`{"input":[{"type":"function_call_output","name":"note","output":"ok"}]}`)
-		require.Equal(t, tt.ok, new(OpenAIGatewayHandler).validateFunctionCallOutputRequest(c, raw, zap.NewNop()))
+		forward := normalizeCodexRetainedOutputs(c, raw, zap.NewNop())
+		require.Equal(t, tt.ok, new(OpenAIGatewayHandler).validateFunctionCallOutputRequest(c, forward, zap.NewNop()))
+		previous := append([]byte(`{"previous_response_id":"resp_original",`), raw[1:]...)
+		require.Equal(t, previous, normalizeCodexRetainedOutputs(c, previous, zap.NewNop()))
 		strict := service.ValidateFunctionCallOutputContextBytes(raw)
 		require.True(t, strict.HasFunctionCallOutputMissingCallID)
 	}
