@@ -156,6 +156,12 @@ func AnalyzeToolContinuationSignals(reqBody map[string]any) ToolContinuationSign
 
 // ValidateFunctionCallOutputContextBytes 基于 raw JSON 校验工具输出续链，避免 handler 预校验阶段全量解码大 input。
 func ValidateFunctionCallOutputContextBytes(body []byte) FunctionCallOutputValidation {
+	return ValidateFunctionCallOutputContextBytesWithStandalone(body, nil)
+}
+
+// ValidateFunctionCallOutputContextBytesWithStandalone excludes only recognized
+// standalone inputs from pairing. All other outputs still require their own IDs.
+func ValidateFunctionCallOutputContextBytesWithStandalone(body []byte, standalone func(gjson.Result) bool) FunctionCallOutputValidation {
 	result := FunctionCallOutputValidation{}
 	if len(body) == 0 {
 		return result
@@ -175,8 +181,11 @@ func ValidateFunctionCallOutputContextBytes(body []byte) FunctionCallOutputValid
 		itemType := item.Get("type").String()
 		switch {
 		case isCodexToolCallOutputItemType(itemType):
-			result.HasFunctionCallOutput = true
 			callID := strings.TrimSpace(item.Get("call_id").String())
+			if callID == "" && standalone != nil && standalone(item) {
+				return true
+			}
+			result.HasFunctionCallOutput = true
 			if callID == "" {
 				result.HasFunctionCallOutputMissingCallID = true
 				return true

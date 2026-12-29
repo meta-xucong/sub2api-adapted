@@ -20,6 +20,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -1901,11 +1902,39 @@ func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequest(c *gin.Context,
 		return true
 	}
 
+	// Codex may retain client-authored outputs across compaction after the
+	// paired history is gone. Recheck only a would-be rejection, without
+	// changing the forwarded body or exempting any sibling tool results.
+	if validation.HasFunctionCallOutputMissingCallID && isBareOpenAIResponsesPath(c) &&
+		openai.IsCodexOfficialClientByHeaders(c.Request.UserAgent(), c.GetHeader("originator")) && hasUniqueJSONMembers(body) {
+		var standalone, missing, named, explicitID int
+		validation = service.ValidateFunctionCallOutputContextBytesWithStandalone(body, func(item gjson.Result) bool {
+			missing++
+			if item.Get("call_id").Exists() {
+				explicitID++
+			}
+			if strings.TrimSpace(item.Get("name").Str) != "" {
+				named++
+			}
+			if !isCodexStandaloneOutput(item) {
+				return false
+			}
+			standalone++
+			return true
+		})
+		reqLog.Info("openai.codex_standalone_outputs",
+			zap.Int("count", standalone), zap.Int("missing_or_blank_id", missing),
+			zap.Int("named", named), zap.Int("explicit_id", explicitID),
+			zap.Bool("has_other_outputs", validation.HasFunctionCallOutput))
+		if !validation.HasFunctionCallOutput {
+			return true
+		}
+	}
 	if validation.HasFunctionCallOutputMissingCallID {
 		reqLog.Warn("openai.request_validation_failed",
 			zap.String("reason", "function_call_output_missing_call_id"),
 		)
-		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "function_call_output requires call_id on HTTP requests; continuation via previous_response_id is only supported on Responses WebSocket v2")
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "function_call_output requires call_id for a tool result. Resend the result with the call_id from its original tool call.")
 		return false
 	}
 	if validation.HasItemReferenceForAllCallIDs {
@@ -1915,8 +1944,42 @@ func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequest(c *gin.Context,
 	reqLog.Warn("openai.request_validation_failed",
 		zap.String("reason", "function_call_output_missing_item_reference"),
 	)
-	h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "function_call_output requires item_reference ids matching each call_id on HTTP requests; continuation via previous_response_id is only supported on Responses WebSocket v2")
+	h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "function_call_output requires item_reference ids matching each call_id when the original tool calls are missing. Resend the matching calls or references.")
 	return false
+}
+
+// Codex turn/start.toolOutput supplies a name instead of a call_id.
+// Null or blank IDs are not omissions. The existing bootstrap parsers
+// remain the only exceptions for automation and delegation envelopes.
+func isCodexStandaloneOutput(item gjson.Result) bool {
+	name, ns := item.Get("name"), item.Get("namespace")
+	if item.Get("type").Str != "function_call_output" || item.Get("call_id").Exists() ||
+		strings.TrimSpace(name.Str) == "" || (ns.Exists() && strings.TrimSpace(ns.Str) == "") ||
+		isCodexDelegationTool(ns.Str, name.Str) || (ns.Str == "codex_app" && name.Str == "automation_update") {
+		return false
+	}
+	output := item.Get("output")
+	if output.Type == gjson.String {
+		return true
+	}
+	if !output.IsArray() {
+		return false
+	}
+	valid := false
+	output.ForEach(func(_, part gjson.Result) bool {
+		switch part.Get("type").Str {
+		case "input_text":
+			valid = part.Get("text").Type == gjson.String
+		case "input_image":
+			valid = part.Get("image_url").Str != ""
+		case "input_audio":
+			valid = part.Get("audio_url").Str != "" || part.Get("file_id").Str != ""
+		default:
+			valid = false
+		}
+		return valid
+	})
+	return valid
 }
 
 func normalizeCodexDelegationBootstrap(body []byte) ([]byte, bool) {
